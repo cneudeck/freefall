@@ -51,7 +51,7 @@ actionable, refresh the queue, starting with the next action. Skip work that may
 Messages clarify only. Use set_plan again only to interrupt and replace the standing orders.";
 
 const MAX_QUEUE: usize = 6;
-const MAX_ITEM: usize = 160;
+const MAX_ITEM: usize = 240;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -193,7 +193,11 @@ impl Call {
             );
             for item in &mut queue {
                 *item = item.trim().to_owned();
-                ensure!(valid_line(item, MAX_ITEM), "Invalid planner queue item");
+                ensure!(
+                    valid_line(item, MAX_ITEM),
+                    "Invalid planner queue item (len={}, max={MAX_ITEM})",
+                    item.chars().count()
+                );
             }
         }
         Ok(Self {

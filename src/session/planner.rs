@@ -22,6 +22,7 @@ use codex::{Call, Codex, Tool, agent::Agent};
 use task::{Dispatch, Task};
 
 const HOLD: &str = "[Planner] Hold. Stop work, release held inputs and wait for a new directive.";
+const MAX_CONTINUOUS_REVIEW_FAILURES: u32 = 3;
 
 #[derive(Default)]
 struct State {
@@ -293,19 +294,41 @@ impl Planner {
         session.planner_notice(&self.status()).await?;
         let mut last_review = None;
         let mut agent = None;
+        let mut consecutive_failures: u32 = 0;
         loop {
             let active = self.state.lock().unwrap().active();
             if !active {
                 agent = None;
+                consecutive_failures = 0;
             }
             tokio::select! {
                 biased;
-                _ = self.changed.notified() => agent = None,
+                _ = self.changed.notified() => {
+                    agent = None;
+                    consecutive_failures = 0;
+                }
                 result = self.review(session, &mut last_review, &mut agent), if active => {
-                    if let Err(error) = result {
-                        let held = self.revise(|s| s.paused = true);
-                        session.hold_if_needed(held).await?;
-                        session.planner_notice(&format!("Review failed ({error}). Paused. Type /planner resume to retry.")).await?;
+                    match result {
+                        Ok(()) => consecutive_failures = 0,
+                        Err(error) => {
+                            let keep_going = {
+                                let state = self.state.lock().unwrap();
+                                state.config.mode == PlannerMode::Continuous
+                                    && state.active_directive().is_some()
+                            };
+                            if keep_going && consecutive_failures + 1 < MAX_CONTINUOUS_REVIEW_FAILURES {
+                                consecutive_failures += 1;
+                                agent = None;
+                                session.planner_log(&format!(
+                                    "Review failed ({error}). Keeping current plan and retrying ({consecutive_failures}/{MAX_CONTINUOUS_REVIEW_FAILURES})."
+                                ));
+                            } else {
+                                consecutive_failures = 0;
+                                let held = self.revise(|s| s.paused = true);
+                                session.hold_if_needed(held).await?;
+                                session.planner_notice(&format!("Review failed ({error}). Paused. Type /planner resume to retry.")).await?;
+                            }
+                        }
                     }
                 }
             }

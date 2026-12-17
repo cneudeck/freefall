@@ -73,13 +73,13 @@ fn priorities(items: &[&str]) -> String {
 
 #[test]
 fn queues_are_bounded_and_each_objective_is_validated() -> Result<()> {
-    let full = priorities(&["é".repeat(160).as_str(); 6]);
+    let full = priorities(&["é".repeat(240).as_str(); 6]);
     assert_eq!(codex::decode(full.as_bytes())?.queue.len(), 6);
     for invalid in [
         priorities(&[]),
         priorities(&["item"; 7]),
         priorities(&[" ", "Read"]),
-        priorities(&["a", &"b".repeat(161)]),
+        priorities(&["a", &"b".repeat(241)]),
         priorities(&["Read", "First\nSecond"]),
         priorities(&["Read", "@ff local"]),
         response("set_plan", "Missing queue", "Read"),
@@ -1338,6 +1338,84 @@ async fn planner_routes_text1_ink_replies_without_drawing_on_overlay() -> Result
     };
     timeout(Duration::from_secs(10), async {
         tokio::try_join!(session.run(&mut backend, events), drive_no_overlay)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn continuous_mode_keeps_active_plan_across_transient_review_failures() -> Result<()> {
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "continuous",
+        "--prompt",
+        "Keep working continuously",
+    ]);
+    let trace = Trace::default();
+    let mut backend = Backend::open(&opts).await?;
+    let (mut session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    let mut requests = fake_model(&mut session, 0).await?;
+    let (observer, mut log) = tokio::sync::mpsc::unbounded_channel();
+    let drive = async {
+        incoming(&peer, json!({"type":"session.created"})).await?;
+        let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
+        answer
+            .send(tool_response(
+                "set_plan",
+                json!({"memory":"Active","text":"Work continuously","queue":["Step one","Step two"]}),
+            ))
+            .unwrap();
+        let first = next_event(&mut peer).await?;
+        accept(&peer, &first).await?;
+
+        // Two transient review failures must keep the active plan running without sending Hold.
+        for attempt in ["(1/3)", "(2/3)"] {
+            let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
+            answer.send(priorities(&[&"x".repeat(241)])).unwrap();
+            loop {
+                if matches!(log.recv().await.unwrap(), SessionEvent::Log(line) if line.contains("Keeping current plan") && line.contains(attempt))
+                {
+                    break;
+                }
+            }
+            incoming(
+                &peer,
+                json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":format!("ok_{attempt}"),"command":{"type":"computer.click","x":310,"y":360}}
+                ]}),
+            )
+            .await?;
+            let result = next_event(&mut peer).await?;
+            assert_eq!(result["type"], "computer.command.results");
+            assert_eq!(result["results"][0]["status"], "succeeded");
+        }
+
+        // A valid review resets the consecutive failure counter.
+        let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
+        answer.send(priorities(&["Step three"])).unwrap();
+        let updated = next_event(&mut peer).await?;
+        assert!(updated["text"].as_str().unwrap().contains("Step three"));
+        accept(&peer, &updated).await?;
+
+        // Three consecutive failures in a row should pause and send Hold.
+        for _ in 0..3 {
+            let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
+            answer
+                .send("data: {\"type\":\"response.failed\"}\n\n".into())
+                .unwrap();
+        }
+        assert_eq!(next_event(&mut peer).await?["text"], HOLD);
+        notice(&mut log, "Review failed").await;
+        peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            session.with_observer(observer).run(&mut backend, events),
+            drive
+        )
     })
     .await??;
     Ok(())
