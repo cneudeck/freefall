@@ -27,7 +27,7 @@ Choose exactly one planner decision per review. Let Skydive choose individual ac
 The screen may change. An accepted input acknowledges receipt only. \
 Check the image and progress and answer Skydive's questions. \
 The last new_reports entries in progress.reports are fresh. Check their directive_number against \
-the current one. Skydive sends [To Planner] reports via labels or visible ink. \
+the current one. Skydive sends [To Planner] reports via status labels or text1 ink replies. \
 Wait while on track. When there is no directive, Skydive cannot act. Ask the user if blocked \
 on their input, and finish only after checking the outcome. Keep a compact factual memory for \
 the next turn including constraints, progress, failed approaches and next checks. It replaces \

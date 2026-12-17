@@ -620,6 +620,22 @@ fn marker_text(value: &str) -> String {
     )
 }
 
+fn planner_reply_text(cmd: &Value) -> Option<&str> {
+    if !ink::is_reply(cmd) {
+        return None;
+    }
+    let text = cmd["text"].as_str()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("@label ")
+        || text.contains('\0')
+        || text.len() > 65536
+    {
+        return None;
+    }
+    Some(text)
+}
+
 pub(crate) fn clear_speech(transport: Transport) {
     if transport == Transport::Rust {
         println!("[SKYDIVE CLEAR]");
@@ -1423,7 +1439,9 @@ impl Session<'_> {
                         }
                         stop |= matches!(kind, "computer.stop" | "computer.hangup");
                         let reply = ink::is_reply(cmd);
-                        let speech = if ink::is_drawing(kind) {
+                        let planner_reply =
+                            self.planner.is_some() && planner_reply_text(cmd).is_some();
+                        let speech = if ink::is_drawing(kind) && !planner_reply {
                             Some(self.speech.lock().await)
                         } else {
                             None
@@ -1510,7 +1528,9 @@ impl Session<'_> {
                             }
                             res
                         } else if authorized.is_ok() || always_allowed {
-                            if self.takeover.is_some()
+                            if planner_reply {
+                                Ok(false)
+                            } else if self.takeover.is_some()
                                 && matches!(kind, "computer.wait" | "computer.sleep")
                             {
                                 tokio::select! {

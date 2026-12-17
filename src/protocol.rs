@@ -130,11 +130,9 @@ impl Screen {
             } else {
                 context.push_str(" Report milestones, completion, blockers and questions");
             }
-            context.push_str(" to the parent with the prefix [To Planner] in a short status label");
-            if self.ink {
-                context.push_str(" or text1 ink reply");
-            }
-            context.push_str(". Never type reports into an app.");
+            context.push_str(
+                " to the parent with the prefix [To Planner] in a short status label or text1 ink reply (delivered to the parent without drawing on screen). Never type reports into an app.",
+            );
             if !continuous {
                 context.push_str(" If blocked, wait for the parent's answer. When finished, wait for a new directive.");
             }
@@ -171,7 +169,11 @@ impl Screen {
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
             let text_only = opts.ios_text_only();
-            if text_only {
+            if directed && text_only {
+                context.push_str(" The only drawing tool is text1. Use it for [To Planner] reports, which go to the parent. Any position works. Do not use pens or the eraser.");
+            } else if directed {
+                context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for [To Planner] reports (delivered to the parent without drawing on screen).");
+            } else if text_only {
                 context.push_str(" The only drawing tool is text1. Its text goes to a panel beside the phone and never appears in the video, so any position works. Do not use pens or the eraser.");
             } else {
                 context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels.");
@@ -192,6 +194,9 @@ impl Screen {
             } else {
                 context.push_str(" Use text for typing into an app only.");
             }
+        } else if directed {
+            computer["drawing"] = json!({"supported":["ink"]});
+            context.push_str(" Enabled drawing tools: text1. Use text1 only for [To Planner] reports to the parent; they are delivered to the planner without drawing on screen.");
         }
         let mut session = json!({"type":"skydive", "computer":computer, "context":context});
         if !directed && !opts.prompt().is_empty() {
@@ -1505,6 +1510,26 @@ mod tests {
             screen.session(&android)["computer"]
                 .get("drawing")
                 .is_none()
+        );
+        let planner_no_overlay = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--no-overlay",
+            "--planner",
+            "--prompt",
+            "Check status",
+        ]);
+        let planned_no_overlay = screen.session(&planner_no_overlay);
+        assert_eq!(
+            planned_no_overlay["computer"]["drawing"]["supported"],
+            json!(["ink"])
+        );
+        assert!(
+            planned_no_overlay["context"]
+                .as_str()
+                .unwrap()
+                .contains("without drawing on screen")
         );
 
         screen.ink = true;

@@ -1203,3 +1203,142 @@ async fn chrome_bar_planner_writes_trace_without_ui_only_websocket_packets() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn planner_routes_text1_ink_replies_without_drawing_on_overlay() -> Result<()> {
+    use crate::renderer::{Applied, Renderer, Request};
+
+    let opts = Options::parse_from(["freefall", "--planner", "--prompt", "Report progress"]);
+    let trace = Trace::default();
+    let mut backend = Backend::open(&opts).await?;
+    let (renderer, mut draw_requests) = Renderer::channel();
+    backend.renderer = Some(renderer);
+    let (mut session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    let mut requests = fake_model(&mut session, 0).await?;
+    let (observer, mut log) = mpsc::unbounded_channel();
+    let session = session.with_observer(observer);
+    let drive = async {
+        incoming(&peer, json!({"type":"session.created"})).await?;
+        let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
+        answer
+            .send(response("set_directive", "", "Report status"))
+            .unwrap();
+        let event = next_event(&mut peer).await?;
+        accept(&peer, &event).await?;
+        let _ = next_activity(&mut log).await;
+
+        let (_, _, hold_review) = next_review(&mut peer, &mut requests).await?;
+        incoming(
+            &peer,
+            json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"r1","command":{"type":"computer.ink","tool":"text1","text":"[To Planner] Two rows ready","points":[[10,10]]}},
+                {"op":"ready","command_id":"r2","command":{"type":"computer.ink","tool":"text1","text":"Checking the next row","points":[[20,20]]}},
+                {"op":"ready","command_id":"l1","command":{"type":"computer.ink","tool":"text1","text":"@label Total","points":[[30,30]]}},
+                {"op":"ready","command_id":"p1","command":{"type":"computer.ink","tool":"pen","points":[[10,10],[50,50]]}}
+            ]}),
+        )
+        .await?;
+
+        // Only the explicit @label callout and pen stroke should hit the desktop overlay.
+        let Request::Apply(first_draw, reply) =
+            timeout(Duration::from_secs(2), draw_requests.recv())
+                .await?
+                .unwrap()
+        else {
+            panic!("expected Apply for @label");
+        };
+        assert_eq!(first_draw["text"], "@label Total");
+        reply.send(Ok(Applied::default())).unwrap();
+
+        let Request::Apply(second_draw, reply) =
+            timeout(Duration::from_secs(2), draw_requests.recv())
+                .await?
+                .unwrap()
+        else {
+            panic!("expected Apply for pen");
+        };
+        assert_eq!(second_draw["tool"], "pen");
+        reply.send(Ok(Applied::default())).unwrap();
+
+        let ack = next_event(&mut peer).await?;
+        assert_eq!(ack["type"], "computer.command.results");
+        let results = ack["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        assert!(results.iter().all(|r| r["status"] == "succeeded"));
+        assert!(draw_requests.try_recv().is_err());
+
+        hold_review
+            .send(response("wait_for_update", "Got it", ""))
+            .unwrap();
+        let (context, _, done) = next_review(&mut peer, &mut requests).await?;
+        assert_eq!(
+            context["task"]["progress"]["reports"],
+            json!([{"directive_number": 1, "text": "Two rows ready"}])
+        );
+        assert_eq!(
+            context["task"]["progress"]["observations"],
+            json!([
+                {"reply": "Checking the next row"},
+                {"reply": "@label Total"}
+            ])
+        );
+        done.send(response("finish_task", "Done", "Done")).unwrap();
+        let _ = next_event(&mut peer).await?;
+        peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(session.run(&mut backend, events), drive)
+    })
+    .await??;
+
+    // Also verify [To Planner] text1 replies succeed when no overlay renderer exists (--no-overlay).
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--no-overlay",
+        "--prompt",
+        "Report without overlay",
+    ]);
+    let mut backend = Backend::open(&opts).await?;
+    backend.renderer = None;
+    backend.screen.ink = false;
+    let (mut session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    let mut requests = fake_model(&mut session, 0).await?;
+    let drive_no_overlay = async {
+        incoming(&peer, json!({"type":"session.created"})).await?;
+        let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
+        answer
+            .send(response("set_directive", "", "Report headless"))
+            .unwrap();
+        let event = next_event(&mut peer).await?;
+        accept(&peer, &event).await?;
+        let (_, _, hold_review) = next_review(&mut peer, &mut requests).await?;
+        incoming(
+            &peer,
+            json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"h1","command":{"type":"computer.ink","tool":"text1","text":"[To Planner] Works without overlay"}}
+            ]}),
+        )
+        .await?;
+        let ack = next_event(&mut peer).await?;
+        assert_eq!(ack["results"][0]["status"], "succeeded");
+        hold_review
+            .send(response("wait_for_update", "Headless ok", ""))
+            .unwrap();
+        let (context, _, done) = next_review(&mut peer, &mut requests).await?;
+        assert_eq!(
+            context["task"]["progress"]["reports"],
+            json!([{"directive_number": 1, "text": "Works without overlay"}])
+        );
+        done.send(response("finish_task", "Done", "Done")).unwrap();
+        let _ = next_event(&mut peer).await?;
+        peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(session.run(&mut backend, events), drive_no_overlay)
+    })
+    .await??;
+    Ok(())
+}
