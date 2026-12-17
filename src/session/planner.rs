@@ -10,14 +10,15 @@ use tokio::{
 
 use super::{Packet, PlannerStatus, Session, SessionEvent, marker_text};
 use crate::{
-    config::{PLANNER_INTERVAL, PlannerConfig, ReviewChange},
+    config::{PLANNER_INTERVAL, PlannerConfig, PlannerMode, PlannerTools, ReviewChange},
     options::Options,
     protocol,
 };
 
 mod codex;
 mod task;
-use codex::{Call, Codex, Tool};
+pub use codex::agent::prepare_planner;
+use codex::{Call, Codex, Tool, agent::Agent};
 use task::{Dispatch, Task};
 
 const HOLD: &str = "[Planner] Hold. Stop work, release held inputs and wait for a new directive.";
@@ -160,6 +161,17 @@ impl Planner {
             return question.clone();
         }
         match &task.directive {
+            Some(d) if let Some(queue) = &task.queue => {
+                let receipt = if queue.accepted {
+                    "received"
+                } else {
+                    "awaiting receipt"
+                };
+                format!(
+                    "Standing orders — {} · Queue ({receipt}) — {}",
+                    d.text, queue.text
+                )
+            }
             Some(d) if d.accepted => format!("Active directive — {}", d.text),
             Some(d) => format!("Waiting for Skydive to accept — {}", d.text),
             None => "Planning. Skydive is on hold.".into(),
@@ -274,15 +286,22 @@ impl Planner {
                 "{} · {} Use /planner interval 30, /planner reports on|off, /planner status, pause or resume.",
                 state.config.model, state.review_summary()
             ));
+            if state.config.tools == PlannerTools::Full {
+                session.planner_log("Full access · Local Codex can search the web and run unrestricted commands without approval.");
+            }
         }
         session.planner_notice(&self.status()).await?;
         let mut last_review = None;
+        let mut agent = None;
         loop {
             let active = self.state.lock().unwrap().active();
+            if !active {
+                agent = None;
+            }
             tokio::select! {
                 biased;
-                _ = self.changed.notified() => {}
-                result = self.review(session, &mut last_review), if active => {
+                _ = self.changed.notified() => agent = None,
+                result = self.review(session, &mut last_review, &mut agent), if active => {
                     if let Err(error) = result {
                         let held = self.revise(|s| s.paused = true);
                         session.hold_if_needed(held).await?;
@@ -307,7 +326,12 @@ impl Planner {
         }
     }
 
-    async fn review(&self, session: &Session<'_>, last_review: &mut Option<Instant>) -> Result<()> {
+    async fn review(
+        &self,
+        session: &Session<'_>,
+        last_review: &mut Option<Instant>,
+        agent: &mut Option<Agent>,
+    ) -> Result<()> {
         if let Some(last) = *last_review {
             self.wait_for_review(last).await;
         }
@@ -325,13 +349,22 @@ impl Planner {
             let Some(task) = &state.task else {
                 return Ok(());
             };
-            let context = json!({
+            let mut context = json!({
                 "platform":session.opts.mode,
                 "session_context":session.opts.context(),
                 "session_notes":state.session_notes,
                 "elapsed_seconds":session.start.elapsed().as_secs(),
                 "task":task
             });
+            // The local agent retains its first turn. Limited reviews are stateless.
+            let brief = state.config.brief.trim();
+            if !brief.is_empty() && (state.config.tools == PlannerTools::Limited || agent.is_none())
+            {
+                context["planner_brief"] = json!(brief);
+            }
+            if state.config.mode == PlannerMode::Continuous {
+                context["input_idle_seconds"] = json!(task.progress.input_idle_seconds());
+            }
             (
                 context,
                 task.exchange.clone(),
@@ -339,18 +372,41 @@ impl Planner {
                 state.config.clone(),
             )
         };
-        *last_review = Some(Instant::now());
-        let call = timeout(
-            Duration::from_secs(25),
-            self.model.review(&config, &context, exchange, &jpeg),
-        )
-        .await
+        let started = Instant::now();
+        *last_review = Some(started);
+        let call = match config.tools {
+            PlannerTools::Limited => {
+                timeout(
+                    Duration::from_secs(25),
+                    self.model.review(&config, &context, exchange, &jpeg),
+                )
+                .await
+            }
+            PlannerTools::Full => {
+                timeout(
+                    Duration::from_secs(90),
+                    Agent::review(agent, &config, &context, &jpeg, session.trace),
+                )
+                .await
+            }
+        }
         .context("Planner timed out")??;
         let permit = session.outgoing.reserve().await.context("Peer closed")?;
         if session.freshness.fresh_epoch() != Some(epoch) {
             return Ok(());
         }
+        let mut review = json!({
+            "type":"planner.review", "mode":config.mode, "tools":config.tools, "tool":call.tool,
+            "elapsed_ms":started.elapsed().as_millis(), "memory":call.memory,
+            "text":call.text, "queue":call.queue,
+            "directive_number":context["task"]["progress"]["directive_number"],
+            "input_idle_seconds":context["input_idle_seconds"],
+        });
+        let waiting = call.tool == Tool::WaitForUpdate;
         let outcome = self.apply(call, reports)?;
+        review["sent_event_id"] = json!(outcome.event.as_ref().map(|e| &e["event_id"]));
+        review["applied"] = json!(outcome.notice.is_some() || waiting);
+        session.trace.record("planner", &review);
         if outcome.release {
             self.release.notify_one();
         }
@@ -367,49 +423,18 @@ impl Planner {
 
     fn apply(&self, mut call: Call, reports: u64) -> Result<Outcome> {
         let mut state = self.state.lock().unwrap();
+        let mode = state.config.mode;
         let task = state.task.as_mut().context("No current goal")?;
         let mut out = Outcome::default();
-        if task.progress.new_reports > reports && call.tool == Tool::FinishTask {
-            // Let the parent see a late blocker before declaring success.
+        if task.progress.new_reports > reports
+            && matches!(call.tool, Tool::FinishTask | Tool::UpdateQueue)
+        {
+            // A late report may invalidate the next steps or reveal a blocker.
             return Ok(out);
         }
         let result = match call.tool {
-            Tool::SetDirective | Tool::MessageSkydive => {
-                let directive = call.tool == Tool::SetDirective;
-                ensure!(
-                    directive || task.directive.is_some(),
-                    "Cannot message without a directive"
-                );
-                let previous = if directive {
-                    &task.directive
-                } else {
-                    &task.last_message
-                };
-                if previous
-                    .as_ref()
-                    .is_some_and(|d| d.text == call.text && d.accepted)
-                {
-                    "Already accepted. No duplicate sent."
-                } else {
-                    let label = if directive { "Directive" } else { "Message" };
-                    let message = format!("{label}: {}", call.text);
-                    let event = protocol::text_event(&format!("[Planner] {message}"));
-                    let dispatch = Dispatch {
-                        event_id: event["event_id"].as_str().unwrap().to_owned(),
-                        text: std::mem::take(&mut call.text),
-                        accepted: false,
-                    };
-                    if directive {
-                        out.release = task.hold();
-                        task.progress.directive_number += 1;
-                        task.directive = Some(dispatch);
-                    } else {
-                        task.last_message = Some(dispatch);
-                    }
-                    out.event = Some(event);
-                    out.notice = Some(message);
-                    "Sent. Check the accepted flag and observations in the next snapshot."
-                }
+            Tool::SetDirective | Tool::SetPlan | Tool::UpdateQueue | Tool::MessageSkydive => {
+                out.dispatch(mode, task, &call)?
             }
             Tool::WaitForUpdate => {
                 ensure!(task.directive.is_some(), "Cannot wait without a directive");
@@ -442,6 +467,93 @@ struct Outcome {
     event: Option<serde_json::Value>,
     notice: Option<String>,
     release: bool,
+}
+
+impl Outcome {
+    fn dispatch(
+        &mut self,
+        mode: PlannerMode,
+        task: &mut Task,
+        call: &Call,
+    ) -> Result<&'static str> {
+        let accepted = |previous: &Option<Dispatch>, text: &str| {
+            previous
+                .as_ref()
+                .is_some_and(|d| d.accepted && d.text == text)
+        };
+        let queue = call
+            .queue
+            .iter()
+            .enumerate()
+            .map(|(i, item)| format!("{}. {item}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let duplicate = "Already accepted. No duplicate sent.";
+        let message = match call.tool {
+            Tool::SetDirective | Tool::SetPlan => {
+                let plan = call.tool == Tool::SetPlan;
+                ensure!(
+                    plan == (mode == PlannerMode::Continuous),
+                    "Wrong directive for planner mode"
+                );
+                if accepted(&task.directive, &call.text) && (!plan || accepted(&task.queue, &queue))
+                {
+                    return Ok(duplicate);
+                }
+                let mut message = format!("Directive: {}", call.text);
+                if plan {
+                    message.push_str(&format!(" Queue: {queue}"));
+                }
+                message
+            }
+            Tool::UpdateQueue => {
+                ensure!(
+                    mode == PlannerMode::Continuous
+                        && task.directive.as_ref().is_some_and(|d| d.accepted),
+                    "Cannot update the queue without accepted standing orders"
+                );
+                if accepted(&task.queue, &queue) {
+                    return Ok(duplicate);
+                }
+                format!("Queue: {queue}")
+            }
+            Tool::MessageSkydive => {
+                ensure!(
+                    task.directive.is_some(),
+                    "Cannot message without a directive"
+                );
+                if accepted(&task.last_message, &call.text) {
+                    return Ok(duplicate);
+                }
+                format!("Message: {}", call.text)
+            }
+            _ => unreachable!(),
+        };
+        // The operator can resume from this event even if it stopped after a long wait.
+        let message = marker_text(&message);
+        let event = if call.tool == Tool::UpdateQueue {
+            let orders = &task.directive.as_ref().unwrap().text;
+            protocol::text_event(&format!("[Planner] Directive: {orders} {message}"))
+        } else {
+            protocol::text_event(&format!("[Planner] {message}"))
+        };
+        if matches!(call.tool, Tool::SetDirective | Tool::SetPlan) {
+            self.release = task.hold();
+            task.progress.directive_number += 1;
+            task.directive = Some(Dispatch::new(&event, call.text.clone()));
+        }
+        // Only the directive owns the input gate. A new queue keeps its ID stable.
+        if !queue.is_empty() {
+            task.queue = Some(Dispatch::new(&event, queue));
+            task.last_message = None;
+        }
+        if call.tool == Tool::MessageSkydive {
+            task.last_message = Some(Dispatch::new(&event, call.text.clone()));
+        }
+        self.event = Some(event);
+        self.notice = Some(message);
+        Ok("Sent. Check the accepted flag and observations in the next snapshot.")
+    }
 }
 
 impl Session<'_> {

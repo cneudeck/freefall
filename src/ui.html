@@ -382,14 +382,15 @@ function showPlannerActivity(s, activity) {
     row('Goal', activity.goal);
     if (activity.latest_update) row('Latest input', activity.latest_update);
     if (activity.directive) dispatch('Directive #' + activity.directive_number, activity.directive);
+    if (activity.queue) dispatch('Queue', activity.queue);
     if (activity.message) dispatch('Message', activity.message);
     for (const report of activity.reports) row('Skydive · #' + report.directive_number, report.text);
   }
   if (activity?.directive) {
-    const latest = activity.message || activity.directive;
-    s.plannerSummary = (activity.message ? 'Message' : 'Directive #' + activity.directive_number)
-      + (latest.accepted ? ' received' : ' awaiting receipt');
-    s.plannerText = latest.text;
+    const latest = activity.message || activity.queue || activity.directive;
+    const label = activity.message ? 'Message' : activity.queue ? 'Queue' : 'Directive #' + activity.directive_number;
+    s.plannerSummary = label + (latest.accepted ? ' received' : ' awaiting receipt');
+    s.plannerText = latest === activity.queue ? latest.text.split('\n', 1)[0] : latest.text;
   } else {
     s.plannerSummary = '';
   }

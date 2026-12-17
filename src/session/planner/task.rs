@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use serde::Serialize;
 use serde_json::Value;
+use tokio::time::Instant;
 
 use crate::session::{PlannerActivity, PlannerMessage, PlannerReport};
 
@@ -13,12 +14,24 @@ pub(super) struct Dispatch {
     pub event_id: String,
 }
 
+impl Dispatch {
+    pub fn new(event: &Value, text: String) -> Self {
+        Self {
+            event_id: event["event_id"].as_str().unwrap().to_owned(),
+            text,
+            accepted: false,
+        }
+    }
+}
+
 #[derive(Default, Serialize)]
 pub(super) struct Task {
     pub goal: String,
     pub updates: VecDeque<String>,
     pub memory: String,
     pub directive: Option<Dispatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Dispatch>,
     pub last_message: Option<Dispatch>,
     pub waiting_for_user: Option<String>,
     pub progress: Progress,
@@ -41,6 +54,7 @@ impl Task {
             latest_update: self.updates.back().map(preview),
             directive_number: self.progress.directive_number,
             directive: self.directive.as_ref().map(message),
+            queue: self.queue.as_ref().map(message),
             message: self.last_message.as_ref().map(message),
             reports: self
                 .progress
@@ -63,20 +77,31 @@ impl Task {
     }
 
     pub fn accept(&mut self, id: &str) -> bool {
-        for dispatch in [&mut self.directive, &mut self.last_message]
+        if self
+            .directive
+            .as_ref()
+            .is_some_and(|d| !d.accepted && d.event_id == id)
+        {
+            self.progress.idle_from = Some(Instant::now());
+        }
+        // Standing orders and their initial queue share a single receipt.
+        let mut changed = false;
+        for dispatch in [&mut self.directive, &mut self.queue, &mut self.last_message]
             .into_iter()
             .flatten()
         {
             if dispatch.event_id == id && !dispatch.accepted {
                 dispatch.accepted = true;
-                return true;
+                changed = true;
             }
         }
-        false
+        changed
     }
 
     pub fn hold(&mut self) -> bool {
+        self.progress.idle_from = None;
         self.last_message = None;
+        self.queue = None;
         self.directive.take().is_some()
     }
 }
@@ -97,6 +122,8 @@ pub(super) struct Progress {
     observations: VecDeque<Observation>,
     reports: VecDeque<PlannerReport>,
     pub new_reports: u64,
+    #[serde(skip)]
+    idle_from: Option<Instant>,
 }
 
 #[derive(Serialize)]
@@ -114,6 +141,10 @@ enum Observation {
 }
 
 impl Progress {
+    pub fn input_idle_seconds(&self) -> Option<u64> {
+        self.idle_from.map(|start| start.elapsed().as_secs())
+    }
+
     pub fn observe(&mut self, text: &str, reply: bool) -> bool {
         let text = text.trim();
         if text.is_empty() {
@@ -145,6 +176,18 @@ impl Progress {
     pub fn command(&mut self, kind: &str, succeeded: bool, reply: Option<&str>) -> bool {
         if succeeded {
             self.succeeded += 1;
+            if matches!(
+                kind,
+                "computer.click"
+                    | "computer.drag"
+                    | "computer.scroll"
+                    | "computer.press"
+                    | "computer.hotkey"
+                    | "computer.hold"
+                    | "computer.text"
+            ) {
+                self.idle_from = Some(Instant::now());
+            }
         } else {
             self.failed += 1;
         }
@@ -180,4 +223,29 @@ impl Progress {
         }
         succeeded && reply.is_some_and(|text| self.observe(text, true))
     }
+}
+
+#[test]
+fn waits_reports_and_failed_actions_do_not_mask_idle_time() {
+    let mut task = Task {
+        directive: Some(Dispatch::new(
+            &serde_json::json!({"event_id":"orders"}),
+            "Inspect".into(),
+        )),
+        ..Task::default()
+    };
+    task.accept("orders");
+    assert!(task.progress.input_idle_seconds().is_some());
+    let idle = Instant::now() - std::time::Duration::from_secs(10);
+    task.progress.idle_from = Some(idle);
+    task.accept("orders");
+    task.progress.command("computer.sleep", true, None);
+    task.progress
+        .command("computer.ink", true, Some("[To Planner] Waiting"));
+    task.progress.command("computer.click", false, None);
+    assert_eq!(task.progress.idle_from, Some(idle));
+    task.progress.command("computer.click", true, None);
+    assert!(task.progress.idle_from.unwrap() > idle);
+    task.hold();
+    assert_eq!(task.progress.input_idle_seconds(), None);
 }

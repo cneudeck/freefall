@@ -33,6 +33,7 @@ use crate::{
 
 mod planner;
 use planner::Planner;
+pub use planner::prepare_planner;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -315,6 +316,8 @@ pub struct PlannerActivity {
     pub latest_update: Option<String>,
     pub directive_number: u64,
     pub directive: Option<PlannerMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<PlannerMessage>,
     pub message: Option<PlannerMessage>,
     pub reports: Vec<PlannerReport>,
 }

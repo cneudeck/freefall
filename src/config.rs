@@ -38,6 +38,22 @@ pub enum ActionSpeed {
     Fast,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerMode {
+    #[default]
+    Step,
+    Continuous,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerTools {
+    #[default]
+    Limited,
+    Full,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewChange {
@@ -49,6 +65,8 @@ pub enum ReviewChange {
 #[serde(default, deny_unknown_fields)]
 pub struct PlannerConfig {
     pub enabled: bool,
+    pub mode: PlannerMode,
+    pub tools: PlannerTools,
     pub model: String,
     pub interval_seconds: u64,
     pub review_on_report: bool,
@@ -59,12 +77,16 @@ pub struct PlannerConfig {
     pub service_tier: String,
     #[serde(alias = "meta_prompt", skip_serializing_if = "String::is_empty")]
     pub instructions: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub brief: String,
 }
 
 impl Default for PlannerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: PlannerMode::default(),
+            tools: PlannerTools::default(),
             model: "gpt-6.3-astra".into(),
             interval_seconds: 15,
             review_on_report: true,
@@ -72,6 +94,7 @@ impl Default for PlannerConfig {
             reasoning_effort: "low".into(),
             service_tier: String::new(),
             instructions: String::new(),
+            brief: String::new(),
         }
     }
 }
@@ -669,7 +692,10 @@ mod tests {
             wake_word: None,
             planner: Some(PlannerConfig {
                 enabled: true,
+                mode: PlannerMode::Continuous,
+                tools: PlannerTools::Full,
                 instructions: "Keep the queue moving.".into(),
+                brief: "Review urgent items first.".into(),
                 ..Default::default()
             }),
             rtc_http_proxy: Some("127.0.0.1:8080".into()),

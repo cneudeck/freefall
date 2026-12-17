@@ -43,12 +43,58 @@ fn response(name: &str, memory: &str, text: &str) -> String {
     if name != "wait_for_update" || !text.is_empty() {
         args["text"] = json!(text);
     }
+    tool_response(name, args)
+}
+
+fn tool_response(name: &str, args: Value) -> String {
     let message = json!({"type":"response.output_item.done","item":{
         "type":"function_call","name":name,"call_id":format!("call_{name}"),"arguments":args.to_string()
     }});
     format!(
         "event: response.output_item.done\r\ndata: {message}\r\n\r\ndata: {{\"type\":\"response.completed\"}}\n\n"
     )
+}
+
+fn plan(orders: &str) -> String {
+    tool_response(
+        "set_plan",
+        json!({
+            "memory":"Two items", "text":orders, "queue":["Check priority", "Read status"]
+        }),
+    )
+}
+
+fn priorities(items: &[&str]) -> String {
+    tool_response(
+        "update_queue",
+        json!({"memory":"Work in progress", "queue":items}),
+    )
+}
+
+#[test]
+fn queues_are_bounded_and_each_objective_is_validated() -> Result<()> {
+    let full = priorities(&["é".repeat(160).as_str(); 6]);
+    assert_eq!(codex::decode(full.as_bytes())?.queue.len(), 6);
+    for invalid in [
+        priorities(&[]),
+        priorities(&["item"; 7]),
+        priorities(&[" ", "Read"]),
+        priorities(&["a", &"b".repeat(161)]),
+        priorities(&["Read", "First\nSecond"]),
+        priorities(&["Read", "@ff local"]),
+        response("set_plan", "Missing queue", "Read"),
+        tool_response(
+            "update_queue",
+            json!({"memory":"", "text":"New orders", "queue":["Read"]}),
+        ),
+        tool_response(
+            "message_skydive",
+            json!({"memory":"", "text":"Hi", "queue":["Read"]}),
+        ),
+    ] {
+        assert!(codex::decode(invalid.as_bytes()).is_err(), "{invalid}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -381,6 +427,200 @@ async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<
 }
 
 #[tokio::test]
+async fn continuous_reviews_deliver_a_whole_queue_and_trace_silent_turns() -> Result<()> {
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "continuous",
+        "--context",
+        "The list is on the left",
+        "--planner-brief",
+        "Escalate exceptions after five cases",
+        "--prompt",
+        "Inspect the list",
+    ]);
+    let offer = crate::sandbox::SCREEN.session(&opts).to_string();
+    assert!(offer.contains("The list is on the left"));
+    assert!(!offer.contains("Escalate exceptions"));
+    let file = tempfile::NamedTempFile::new()?;
+    let trace = Trace::open(Some(file.path()))?;
+    let mut backend = Backend::open(&opts).await?;
+    let (mut session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    let mut requests = fake_model(&mut session, 0).await?;
+    let (observer, mut log) = mpsc::unbounded_channel();
+    let session = session.with_observer(observer);
+    let drive = async {
+        incoming(&peer, json!({"type":"session.created"})).await?;
+        let (first_context, first, answer) = next_review(&mut peer, &mut requests).await?;
+        assert_eq!(
+            first_context["planner_brief"],
+            "Escalate exceptions after five cases"
+        );
+        assert_eq!(first_context["session_context"], "The list is on the left");
+        assert!(
+            !first["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Escalate exceptions")
+        );
+        let tools = |body: &Value| {
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tools(&first), ["set_plan", "ask_user", "finish_task"]);
+        assert_eq!(
+            first["tools"][0]["parameters"]["required"],
+            json!(["memory", "text", "queue"])
+        );
+        answer.send(plan("Read only")).unwrap();
+        let initial = next_event(&mut peer).await?;
+        assert_eq!(
+            initial["text"],
+            "[Planner] Directive: Read only Queue: 1. Check priority 2. Read status"
+        );
+        accept(&peer, &initial).await?;
+        let accepted = next_activity(&mut log).await;
+        assert_eq!(accepted["directive"]["accepted"], true);
+        assert_eq!(accepted["queue"]["accepted"], true);
+
+        // The next frame may have been sent before the receipt.
+        let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
+        answer
+            .send(response("wait_for_update", "Checked first row", ""))
+            .unwrap();
+        let (context, body, answer) = next_review(&mut peer, &mut requests).await?;
+        assert!(tools(&body).contains(&json!("update_queue")));
+        assert!(context["input_idle_seconds"].is_u64());
+        assert_eq!(context["planner_brief"], first_context["planner_brief"]);
+        assert_eq!(context["task"]["memory"], "Checked first row");
+        assert_eq!(context["task"]["queue"], accepted["queue"]);
+        answer
+            .send(priorities(&["Read status", "Compare rows"]))
+            .unwrap();
+        let update = next_event(&mut peer).await?;
+        assert_eq!(
+            update["text"],
+            "[Planner] Directive: Read only Queue: 1. Read status 2. Compare rows"
+        );
+        assert_ne!(update["event_id"], initial["event_id"]);
+        accept(&peer, &update).await?;
+        let revised = next_activity(&mut log).await;
+        assert_eq!(revised["directive_number"], 1);
+        assert_eq!(revised["directive"], accepted["directive"]);
+        assert_eq!(revised["queue"]["text"], "1. Read status\n2. Compare rows");
+        assert_eq!(revised["queue"]["accepted"], true);
+        peer.incoming.send(json!({"kind":"dc_closed"})).await
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(session.run(&mut backend, events), drive)
+    })
+    .await??;
+    let reviews = std::fs::read_to_string(file.path())?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|line| line["dir"] == "planner")
+        .collect::<Vec<_>>();
+    assert_eq!(reviews.len(), 3);
+    assert_eq!(
+        reviews[0]["event"]["queue"],
+        json!(["Check priority", "Read status"])
+    );
+    assert_eq!(reviews[1]["event"]["tool"], "wait_for_update");
+    assert_eq!(reviews[1]["event"]["memory"], "Checked first row");
+    assert!(reviews[1]["event"]["sent_event_id"].is_null());
+    assert!(reviews[2]["event"]["sent_event_id"].is_string());
+    Ok(())
+}
+
+#[tokio::test]
+async fn queue_edits_keep_in_flight_commands_but_new_orders_revoke_them() -> Result<()> {
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "continuous",
+        "--prompt",
+        "Test selections",
+    ]);
+    let trace = Trace::default();
+    let mut backend = Backend::open(&opts).await?;
+    let (session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    session.freshness.record_delivery(0);
+    let planner = session.planner.as_ref().unwrap();
+    let apply = |s: String| planner.apply(codex::decode(s.as_bytes())?, 0);
+    assert!(apply(response("set_directive", "", "Click now")).is_err());
+    let (tx, rx) = mpsc::channel(3);
+    let mut receive = Box::pin(session.receive(events, tx));
+    incoming(&peer, json!({"type":"session.created"})).await?;
+    let event = apply(plan("Select in order"))?.event.unwrap();
+    let id = event["event_id"].as_str().unwrap();
+    assert!(apply(priorities(&["Blue"])).is_err());
+    assert!(!planner.permits(Some(id)));
+    accept(&peer, &event).await?;
+    incoming(
+        &peer,
+        json!({"type":"computer.commands","updates":[
+            {"op":"begin","command_id":"streamed","command_type":"computer.click"},
+            {"op":"ready","command_id":"queued","command":{"type":"computer.click","x":310,"y":360}}
+        ]}),
+    )
+    .await?;
+    assert!(futures_util::poll!(&mut receive).is_pending());
+    assert_eq!(rx.len(), 1);
+    let update = apply(priorities(&["Blue"]))?;
+    assert!(!update.release && planner.permits(Some(id)));
+    let queue = update.event.unwrap();
+    assert!(!planner.permits(queue["event_id"].as_str()));
+    incoming(&peer, json!({"type":"computer.commands","updates":[
+        {"op":"ready","command_id":"streamed","command":{"type":"computer.click","x":960,"y":480}}
+    ]})).await?;
+    accept(&peer, &queue).await?;
+    peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+    receive.await?;
+    assert!(apply(priorities(&["Blue"]))?.event.is_none());
+    assert!(planner.permits(Some(id)));
+    assert!(planner.label("[To Planner] Blue is done"));
+    let stale = priorities(&["Select blue now"]);
+    assert!(apply(stale)?.event.is_none());
+    assert!(planner.permits(Some(id)));
+    let fresh = codex::decode(priorities(&["Green"]).as_bytes())?;
+    assert!(planner.apply(fresh, 1)?.event.is_some());
+    session.commands(&mut backend, rx, false).await?;
+    for cmd in ["queued", "streamed"] {
+        let result = next_event(&mut peer).await?;
+        assert_eq!(result["results"][0]["command_id"], cmd);
+        assert_eq!(result["results"][0]["status"], "succeeded");
+    }
+    let changed = apply(plan("Inspect only"))?;
+    assert!(changed.release && !planner.permits(Some(id)));
+    assert!(!planner.accepted(queue["event_id"].as_str().unwrap()));
+    assert!(planner.directive_id().is_none());
+    assert!(planner.accepted(changed.event.unwrap()["event_id"].as_str().unwrap()));
+    session.submit_text("/planner pause").await?;
+    assert_eq!(next_event(&mut peer).await?["text"], HOLD);
+    assert!(planner.directive_id().is_none());
+    assert!(
+        planner
+            .state
+            .lock()
+            .unwrap()
+            .task
+            .as_ref()
+            .unwrap()
+            .queue
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn typed_corrections_pause_and_questions_stay_with_the_parent() -> Result<()> {
     let opts = Options::parse_from(["freefall", "--planner", "--bar"]);
     let trace = Trace::default();
@@ -534,9 +774,13 @@ async fn a_lost_capture_discards_advice_without_waiving_the_interval() -> Result
     timeout(Duration::from_secs(10), async {
         tokio::select! {
             result = session.frames() => panic!("Frame loop ended early: {result:?}"),
-            result = async { tokio::try_join!(planner.review(&session, &mut last_review), drive) } => result,
+            result = async {
+                let mut agent = None;
+                tokio::try_join!(planner.review(&session, &mut last_review, &mut agent), drive)
+            } => result,
         }
-    }).await??;
+    })
+    .await??;
     let last = last_review.unwrap();
     assert!(last >= start);
     assert!(futures_util::poll!(Box::pin(planner.wait_for_review(last))).is_pending());
@@ -652,7 +896,8 @@ async fn a_longer_interval_can_defer_a_frame_before_the_request_starts() -> Resu
     let planner = session.planner.as_ref().unwrap();
     let prior = Instant::now() - Duration::from_secs(8);
     let mut last = Some(prior);
-    let mut review = Box::pin(planner.review(&session, &mut last));
+    let mut agent = None;
+    let mut review = Box::pin(planner.review(&session, &mut last, &mut agent));
     assert!(futures_util::poll!(&mut review).is_pending());
     let frame = planner.state.lock().unwrap().requested.take().unwrap();
     session.submit_text("/planner interval 90").await?;
@@ -675,6 +920,11 @@ async fn replacing_a_directive_invalidates_already_queued_actions() -> Result<()
         let call = codex::decode(response("set_directive", "", text).as_bytes())?;
         Ok(planner.apply(call, 0)?.event.unwrap())
     };
+    assert!(
+        planner
+            .apply(codex::decode(plan("New orders").as_bytes())?, 0)
+            .is_err()
+    );
     let (tx, rx) = mpsc::channel(2);
     let mut receive = Box::pin(session.receive(events, tx));
     incoming(&peer, json!({"type":"session.created"})).await?;
@@ -691,6 +941,11 @@ async fn replacing_a_directive_invalidates_already_queued_actions() -> Result<()
     assert!(futures_util::poll!(&mut receive).is_pending());
     assert_eq!(rx.len(), 1);
 
+    assert!(
+        planner
+            .apply(codex::decode(priorities(&["New item"]).as_bytes())?, 0)
+            .is_err()
+    );
     accept(&peer, &directive("Click Green instead")?).await?;
     incoming(
         &peer,

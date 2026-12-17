@@ -489,6 +489,38 @@ freefall --mode linux --interactive --timeout 1800 --planner \
 
 The **Planner** pane in the bar and Chrome shows the goal, latest correction, active directive, follow-up message and four most recent reports. Reports carry their directive number. **Received** means Skydive acknowledged delivery. Look for a report or the parent's final summary to see what happened. Collapse the pane to keep just the summary and pause control.
 
+The default **Step** mode waits for a fresh directive after each objective. For ongoing work with independent steps, choose **Continuous** in the bar before connecting or pass `--planner --planner-mode continuous`.
+
+```sh
+freefall --mode linux --interactive --timeout 300 --planner --planner-mode continuous \
+  --prompt "Monitor the local build dashboard. Inspect failed jobs while others run. Stay read-only and report new failures."
+```
+
+In **Continuous** mode the parent manages strategy. The directive establishes the scenario, Skydive's role and the limits of the task. The parent queues up to six short-term orders and decides when to change course. Skydive handles selection, positioning and timing. If an order becomes impractical, it reports the change and continues other feasible work. When the queue runs out, it reports once and waits for more orders.
+
+The parent can replace the queue without interrupting a gesture. The Planner pane shows the latest queue and its receipt. Skydive tracks completion itself, so the list can include finished items. Use **Pause** or type a correction to interrupt work immediately.
+
+#### Prepare before connecting
+
+`--planner-prepare` asks the local Codex CLI to research the goal with live web search and print a reusable brief. This uses Codex quota without opening a Freefall capture or Skydive connection. Review the brief, then pass it to the parent with `--planner-brief`. Reserve `--context` for shared information such as the scenario and controls.
+
+```sh
+goal='Triage the open support tickets in the visible browser window. Tag and assign them without replying.'
+freefall --planner-prepare --prompt "$goal" > brief.txt
+cat brief.txt
+# Once the ticket queue is open
+freefall --mode linux --planner --planner-mode continuous --planner-interval 10 \
+  --prompt "$goal" --context "J and K move between tickets. L opens the label menu." \
+  --planner-brief "$(cat brief.txt)" --timeout 420
+```
+
+**Limited** is the default. It runs preparation with a read-only Codex sandbox and gives the live parent only the planner decisions described in the [protocol notes](docs/protocol.md#parent-directed-sessions). For live web search and other tools during play, choose **Full access** in the Planner pane or pass `--planner-tools full` on the live command. The parent prioritizes the current screen and can use tools if it gets stuck. Both preparation and full access require a signed-in `codex` on `PATH`. The local account and configuration can differ from Freefall's.
+
+> [!WARNING]
+> Full access lets the parent run unrestricted shell commands, change files and use configured tools and the network without asking. Use it only for trusted tasks. This also applies to preparation if you pass `--planner-tools full` there. Skydive's input controls only govern commands sent through Freefall.
+
+#### During a session
+
 Type corrections or answer the parent in the same box. A correction puts Skydive on hold until the parent sets a new directive. **Pause** suspends work and queues typed updates for the parent. **Resume** asks it to reassess the screen. You can also type `/planner pause`, `/planner resume` or `/planner status`. Disconnect to end streaming.
 
 Change **Review every** in the pane while connected. Clicking the interval beside **Pause** also opens the pane in the bar. Choose a preset or enter 5–3600 seconds. Both interfaces save your preference. The default is 15 seconds. Skydive reports can bring a review forward to five seconds after the last review started. Turn off earlier reviews to keep a fixed interval.
@@ -503,6 +535,8 @@ Save the parent's standing instructions in **Settings → Planner → Persistent
 ```toml
 [planner]
 enabled = true
+mode = "step" # or "continuous"
+tools = "limited" # or "full" for unrestricted local Codex
 model = "gpt-6.3-astra"
 interval_seconds = 15
 review_on_report = true
@@ -510,6 +544,7 @@ use_audio_settings = false
 reasoning_effort = "low"
 service_tier = "fast"
 instructions = "Keep track of milestones. Check the screen before declaring success."
+brief = "" # Optional reference material for the parent
 ```
 
 - To start with a fixed 30-second interval, pass `--planner-interval 30 --planner-review-on-report false`. Command-line overrides apply at the start of each connection. Use `--planner-model`, `--planner-reasoning-effort`, `--planner-service-tier`, `--planner-instructions` (alias `--planner-meta-prompt`) or `--no-planner` to override other defaults.
@@ -550,7 +585,7 @@ In **Settings → Account**, press **Refresh** to check the current profile's Sk
   - With named profiles, **Settings → Account → Check all profiles** asks once for the Skydive usage of Default and every named profile, so you can compare them before switching. The selected profile and any open session stay as they are, but saved sign-ins may refresh. Readings show their age and remain after you switch profiles. They are a snapshot, not a spending limit.
   - Run `freefall --login --account Work` to create or renew a profile from the terminal. Use `--account Work` or `--account default` with `--bar`, `--probe` or a session to override the selection for one run. The override leaves the saved selection unchanged.
   - Profiles share Freefall’s private `auth.json` in `$XDG_STATE_HOME/freefall` (usually `~/.local/state/freefall`) or `%LOCALAPPDATA%\freefall`. Your existing native sign-in stays under **Default**. Adding the first named profile upgrades this file. Older versions only understand the single-account format, so avoid signing in with an older build while profiles are saved.
-- **Session traces (`--trace`):** Appends timestamped events, command results, and audio stats to a mode-`0600` JSONL file (keep private). See [docs/protocol.md](docs/protocol.md) for wire protocol and transport details.
+- **Session traces (`--trace`):** Appends timestamped events, command results, and audio stats to a mode-`0600` JSONL file. Planner traces include the parent's task brief, decisions (including waits), queue and review latency. Local Codex traces can also contain search queries, tool names and the prepared brief. Keep traces private. See [docs/protocol.md](docs/protocol.md) for wire protocol and transport details.
 
 ---
 
