@@ -527,6 +527,16 @@ Change **Review every** in the pane while connected. Clicking the interval besid
 
 For a temporary change, type `/planner interval 30` and `/planner reports off` during a session. Use `/planner reports on` to restore earlier reviews. Typed corrections always request an immediate review.
 
+To watch the exchange, start Freefall with `--trace session.jsonl`. From the checkout, run the following in another terminal.
+
+```sh
+tail -n +1 -F session.jsonl | python3 scripts/planner-trace.py --reviews
+```
+
+Use `python3 scripts/planner-trace.py session.jsonl` afterward for just the messages, receipts and Skydive reports. Add `--reviews` to see silent decisions, review latency and tool activity. Receipts confirm delivery. Check the screen or a report to verify progress. Keep the file and terminal output private.
+
+To compare a planner run with a solo run, use `python3 scripts/planner-trace.py --stats session.jsonl`. Each session produces one JSON line with the longest input gap, messages sent and acknowledged, and the number of inputs completed during reviews. Input APM counts successful clicks, drags, keypresses and holds per minute across the recorded session, including connection and teardown. Repeated inputs can count even if they had no effect in the application.
+
 <details>
 <summary><strong>Planner configuration and data sharing</strong></summary>
 
