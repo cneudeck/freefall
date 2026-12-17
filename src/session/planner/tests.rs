@@ -621,6 +621,138 @@ async fn queue_edits_keep_in_flight_commands_but_new_orders_revoke_them() -> Res
 }
 
 #[tokio::test]
+async fn repeated_sleep_polls_overlap_but_gesture_timing_stays_relative() -> Result<()> {
+    for mode in [None, Some("step"), Some("continuous")] {
+        check_poll_timing(mode).await?;
+    }
+    Ok(())
+}
+
+async fn check_poll_timing(mode: Option<&str>) -> Result<()> {
+    let mut args = vec!["freefall", "--prompt", "Test polling"];
+    if let Some(mode) = mode {
+        args.extend(["--planner", "--planner-mode", mode]);
+    }
+    let opts = Options::parse_from(args);
+    let trace = Trace::default();
+    let mut backend = Backend::open(&opts).await?;
+    let (session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    session.freshness.record_delivery(0);
+    incoming(&peer, json!({"type":"session.created"})).await?;
+    if let Some(planner) = &session.planner {
+        let orders = if mode == Some("step") {
+            response("set_directive", "Check the screen", "Watch the buttons")
+        } else {
+            plan("Watch the buttons")
+        };
+        let event = planner.apply(codex::decode(orders.as_bytes())?, 0)?;
+        accept(&peer, &event.event.unwrap()).await?;
+    }
+    let sleep =
+        |id, ms| json!({"op":"ready","command_id":id,"command":{"type":"computer.sleep","ms":ms}});
+    for i in 0..6 {
+        incoming(
+            &peer,
+            json!({"type":"computer.commands","updates":[sleep(i.to_string(), 200)]}),
+        )
+        .await?;
+    }
+    incoming(
+        &peer,
+        json!({"type":"computer.commands","updates":[
+            sleep("before".into(), 80),
+            {"op":"ready","command_id":"click","command":{"type":"computer.click","x":310,"y":360}}
+        ]}),
+    )
+    .await?;
+    incoming(
+        &peer,
+        json!({"type":"computer.commands","updates":[sleep("after".into(), 80)]}),
+    )
+    .await?;
+    peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+    let (tx, rx) = mpsc::channel(8);
+    session.receive(events, tx).await?;
+    let drive = async {
+        let mut results = vec![];
+        for _ in 0..8 {
+            let event = next_event(&mut peer).await?;
+            results.extend_from_slice(event["results"].as_array().unwrap());
+        }
+        assert_eq!(results.len(), 9);
+        assert!(results.iter().all(|r| r["status"] == "succeeded"));
+        let time = |i: usize| results[i]["timestamp"].as_u64().unwrap();
+        assert!(time(0) >= 190_000);
+        assert!(time(5) - time(0) < 800_000, "polling sleeps accumulated");
+        assert!(time(6) - time(5) >= 75_000);
+        assert!(time(8) - time(7) >= 75_000);
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(session.commands(&mut backend, rx, false), drive)
+    })
+    .await??;
+    assert_eq!(backend.step, 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn held_modifiers_and_explicit_waits_do_not_overlap() -> Result<()> {
+    let opts = Options::parse_from([
+        "freefall",
+        "--planner",
+        "--planner-mode",
+        "continuous",
+        "--prompt",
+        "Test timing",
+    ]);
+    let trace = Trace::default();
+    let mut backend = Backend::open(&opts).await?;
+    // This backend stores modifiers until a key or mouse action needs them.
+    backend.use_desktop_input_for_tests();
+    let (session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    session.freshness.record_delivery(0);
+    let planner = session.planner.as_ref().unwrap();
+    let orders = planner.apply(codex::decode(plan("Test timing").as_bytes())?, 0)?;
+    incoming(&peer, json!({"type":"session.created"})).await?;
+    accept(&peer, &orders.event.unwrap()).await?;
+    let commands = [
+        json!({"type":"computer.hold","key":"ctrl"}),
+        json!({"type":"computer.sleep","ms":60}),
+        json!({"type":"computer.sleep","ms":60}),
+        json!({"type":"computer.release","key":"ctrl"}),
+        json!({"type":"computer.wait","ms":60}),
+        json!({"type":"computer.wait","ms":60}),
+    ];
+    let (tx, rx) = mpsc::channel(commands.len());
+    for (i, command) in commands.iter().enumerate() {
+        incoming(
+            &peer,
+            json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":i.to_string(),"command":command}
+            ]}),
+        )
+        .await?;
+    }
+    peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+    session.receive(events, tx).await?;
+    session.commands(&mut backend, rx, false).await?;
+    let mut last = 0;
+    for command in commands {
+        let response = next_event(&mut peer).await?;
+        let result = &response["results"][0];
+        assert_eq!(result["status"], "succeeded");
+        let timestamp = result["timestamp"].as_u64().unwrap();
+        if command.get("ms").is_some() {
+            assert!(timestamp - last >= 55_000);
+        }
+        last = timestamp;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn typed_corrections_pause_and_questions_stay_with_the_parent() -> Result<()> {
     let opts = Options::parse_from(["freefall", "--planner", "--bar"]);
     let trace = Trace::default();

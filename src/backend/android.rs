@@ -43,6 +43,10 @@ impl Android {
         self.drag = None;
     }
 
+    pub(super) fn has_holds(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn size(&self) -> Result<(u32, u32)> {
         let dims = *self.dimensions.read().unwrap();
         ensure!(dims.0 > 0 && dims.1 > 0, "No device capture yet");

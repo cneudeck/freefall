@@ -140,6 +140,8 @@ A correction or note edit cancels the pending review, revokes any directive and 
 
 `computer.commands` carries `batch_seq` and `updates`. Only execute updates whose `op` is `ready`. A `begin` or `delta` can arrive in a separate batch. The controller tracks command IDs per connection to avoid repeating actions. Return one result for each completed command, preserving the IDs and order. Timestamps are integer microseconds since the client's monotonic start.
 
+In all modes, consecutive single-command `computer.sleep` batches can overlap during idle polling. Each sleep waits for its bounded duration from arrival or the beginning of the polling sequence, whichever came later. A burst of polls cannot build up a backlog of redundant waits. The client still returns one ordered result per command. Waits in mixed batches, `computer.wait`, and sleeps with held inputs keep their relative timing.
+
 ```json
 {
   "event_id": "evt_example",

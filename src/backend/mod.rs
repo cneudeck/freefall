@@ -333,6 +333,16 @@ impl Backend {
         }
     }
 
+    pub(crate) fn has_holds(&self) -> bool {
+        match &self.input {
+            Input::Sandbox => false,
+            Input::Linux(input) => input.has_holds(),
+            Input::Windows(input) => input.has_holds(),
+            Input::Android(input) => input.has_holds(),
+            Input::Ios(input) => input.has_holds(),
+        }
+    }
+
     pub async fn status(&self, text: &str, tone: Tone) {
         self.display_status(text, StatusKind::Message(tone)).await;
     }
@@ -358,11 +368,15 @@ impl Backend {
     }
 
     pub async fn execute(&mut self, cmd: &Value) -> Result<()> {
-        self.execute_command(cmd).await.map(|_| ())
+        self.execute_command(cmd, Duration::ZERO).await.map(|_| ())
     }
 
-    pub(crate) async fn execute_command(&mut self, cmd: &Value) -> Result<bool> {
-        self.execute_with_permit(cmd, takeover::Permit::default())
+    pub(crate) async fn execute_command(
+        &mut self,
+        cmd: &Value,
+        already_waited: Duration,
+    ) -> Result<bool> {
+        self.execute_with_permit(cmd, takeover::Permit::default(), already_waited)
             .await
     }
 
@@ -370,6 +384,7 @@ impl Backend {
         &mut self,
         cmd: &Value,
         permit: takeover::Permit,
+        already_waited: Duration,
     ) -> Result<bool> {
         self.check_input()?;
         let kind = cmd["type"].as_str().context("Missing command type")?;
@@ -420,7 +435,10 @@ impl Backend {
                             250.0
                         }) / 1000.0
                     });
-                sleep(Duration::from_secs_f64(seconds.clamp(0.0, 2.0))).await;
+                let wait = Duration::from_secs_f64(seconds.clamp(0.0, 2.0));
+                if wait > already_waited {
+                    sleep(wait - already_waited).await;
+                }
                 return Ok(false);
             }
             "computer.confirm" => {
