@@ -784,6 +784,7 @@ pub struct SettingsEditor {
     pub overlay: bool,
     pub typewriter: Option<bool>,
     pub task_memory: bool,
+    pub windows_input_grace_ms: u64,
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
     pub ios_view: IosView,
@@ -849,6 +850,9 @@ impl SettingsEditor {
             overlay: cfg.overlay.unwrap_or(true),
             typewriter: cfg.typewriter,
             task_memory: cfg.task_memory.unwrap_or(false),
+            windows_input_grace_ms: cfg
+                .windows_input_grace_ms
+                .unwrap_or(crate::config::DEFAULT_INPUT_GRACE_MS),
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
             ios_view: cfg.ios_view.unwrap_or_default(),
@@ -960,6 +964,11 @@ impl SettingsEditor {
             overlay: merge_setting(base.overlay, self.overlay, true),
             typewriter: self.typewriter,
             task_memory: merge_setting(base.task_memory, self.task_memory, false),
+            windows_input_grace_ms: merge_setting(
+                base.windows_input_grace_ms,
+                self.windows_input_grace_ms,
+                crate::config::DEFAULT_INPUT_GRACE_MS,
+            ),
             monitors: merge_setting(
                 base.monitors.clone(),
                 self.monitors.clone(),
@@ -6034,6 +6043,24 @@ impl BarApp {
             }
         });
 
+        if is_windows_mode {
+            ui.horizontal_wrapped(|ui| {
+                row_label(ui, p, "Local input");
+                let response = ui.add(
+                    egui::Slider::new(&mut s.windows_input_grace_ms, 0..=10000).step_by(250.0),
+                ).on_hover_text("On the next connection, pause desktop actions when you move the mouse or type. Set to zero to disable. Screen and audio sharing continue.");
+                ui.label("ms before new actions");
+                if s.windows_input_grace_ms == 0 {
+                    ui.label(RichText::new("Off").color(p.muted));
+                }
+                if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                    *save_immediate = true;
+                } else if response.changed() {
+                    *mark_debounced = true;
+                }
+            });
+        }
+
         // Defaults row
         ui.horizontal_wrapped(|ui| {
             row_label(ui, p, "Defaults");
@@ -9304,6 +9331,22 @@ mod tests {
         );
         assert_eq!(with_auto.connection, ConnectionState::Connecting);
         assert_eq!(with_auto.initial_action(), None);
+    }
+
+    #[test]
+    fn windows_input_grace_preserves_defaults_and_explicit_zero() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--mode", "windows"]);
+        let mut s = SettingsEditor::from_options(&opts);
+        assert_eq!(s.to_config_file()?.windows_input_grace_ms, None);
+        for ms in [0, 250, 10000] {
+            s.windows_input_grace_ms = ms;
+            let saved = s.to_config_file()?;
+            let parsed: ConfigFile = toml::from_str(&toml::to_string(&saved)?)?;
+            assert_eq!(parsed.windows_input_grace_ms, Some(ms));
+        }
+        s.windows_input_grace_ms = 10001;
+        assert!(s.to_config_file().is_err());
+        Ok(())
     }
 
     #[test]

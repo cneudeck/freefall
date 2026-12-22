@@ -1,0 +1,99 @@
+//! Give the person at the computer priority over queued desktop actions.
+//! The clock on an action is its first arrival, never its dequeue time.
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+use anyhow::{Result, ensure};
+#[cfg(any(windows, test))]
+use std::time::Duration;
+use tokio::sync::Notify;
+
+#[cfg(windows)]
+pub(crate) mod win32;
+
+#[derive(Default)]
+struct State {
+    resume_at: Option<Instant>,
+    buttons: u8,
+}
+
+#[derive(Default)]
+pub(crate) struct Takeover {
+    state: Mutex<State>,
+    pub(crate) release: Notify,
+}
+
+impl Takeover {
+    #[cfg(any(windows, test))]
+    pub(crate) fn activity(&self, now: Instant, grace: Duration, down: u8, up: u8) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entering = state.buttons == 0 && state.resume_at.is_none_or(|at| now >= at);
+        state.buttons = (state.buttons | down) & !up;
+        state.resume_at = Some(now + grace);
+        drop(state);
+        if entering {
+            self.release.notify_one();
+        }
+    }
+
+    fn permits(&self, received: Instant) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.buttons == 0 && state.resume_at.is_none_or(|at| received >= at)
+    }
+}
+
+/// Cloned into blocking input jobs so an intervening local action can still
+/// invalidate them while they wait for a worker or the Enigo lock.
+#[derive(Clone, Default)]
+pub(crate) struct Permit(Option<(Arc<Takeover>, Instant)>);
+
+impl Permit {
+    pub(crate) fn new(takeover: Option<&Arc<Takeover>>, received: Instant) -> Self {
+        Self(takeover.map(|guard| (guard.clone(), received)))
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if let Some((guard, received)) = &self.0 {
+            ensure!(guard.permits(*received), "Local input took priority");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_interruption_invalidates_old_commands_even_after_the_quiet_period() {
+        let guard = Arc::new(Takeover::default());
+        let start = Instant::now();
+        let delay = Duration::from_secs(2);
+        let ticket = |ms| Permit::new(Some(&guard), start + Duration::from_millis(ms));
+        let prior = ticket(0);
+        assert!(prior.check().is_ok());
+        guard.activity(start, delay, 0, 0);
+        guard.release.notified().await;
+        guard.activity(start + Duration::from_secs(1), delay, 0, 0);
+        assert!(prior.check().is_err());
+        assert!(ticket(2999).check().is_err());
+        assert!(ticket(3000).check().is_ok());
+        assert!(Permit::default().check().is_ok());
+    }
+
+    #[test]
+    fn a_stationary_drag_blocks_until_each_button_is_released_and_idle() {
+        let guard = Takeover::default();
+        let t = Instant::now();
+        let delay = Duration::from_secs(1);
+        guard.activity(t, delay, 1, 0);
+        guard.activity(t, delay, 2, 0);
+        guard.activity(t + delay, delay, 0, 1);
+        assert!(!guard.permits(t + delay * 10));
+        guard.activity(t + delay * 10, delay, 0, 2);
+        assert!(!guard.permits(t + delay * 10));
+        assert!(guard.permits(t + delay * 11));
+    }
+}
