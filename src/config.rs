@@ -235,6 +235,8 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speak_labels: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_reminders: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
@@ -626,6 +628,7 @@ mod tests {
             play_audio: Some(true),
             speaker_device: Some("alsa_output.pci-0000_00_1f.3.analog-stereo".into()),
             speak_labels: Some(true),
+            usage_reminders: Some(true),
             reasoning_effort: Some("medium".into()),
             fps: Some(15.0),
             timeout: Some(120.0),

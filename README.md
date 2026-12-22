@@ -527,6 +527,8 @@ The native Rust peer connects to a passive ICE-TCP candidate on port 443. It req
 
 ## Diagnostics, authentication, and tracing
 
+In **Settings → Account**, press **Refresh** to check the current profile's Skydive allowance. **Usage reminders** (`usage_reminders = true`, off by default) checks on connection and about once a minute while connected. The bar briefly shows notices when usage reaches 50%, 80%, 95% or 100%. Trials can have their own allowance. A failed refresh marks the last reading as stale. Reminders leave the session running and do not set spending limits or authorize purchases.
+
 - **Diagnostics (`--probe` / `--doctor`):** Verifies helper binaries, display session, `wlr-layer-shell`, XDG Desktop Portal `ScreenCast`/`RemoteDesktop` (`ConnectToEIS`), GNOME overlay extension, local tools, and account endpoints without capturing the screen or starting WebRTC:
   ```sh
   freefall --probe
