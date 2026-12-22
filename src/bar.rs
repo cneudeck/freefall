@@ -52,6 +52,8 @@ use crate::{
 };
 
 mod accounts;
+#[cfg(target_os = "linux")]
+mod hyprland;
 mod planner;
 #[cfg(any(windows, test))]
 mod windows_drag;
@@ -60,6 +62,7 @@ mod x11;
 
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
+const BAR_APP_ID: &str = "freefall-bar";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
 const BAR_WIDTH_COMPACT: f32 = 360.0;
 const BAR_HEIGHT_INITIAL: f32 = 48.0;
@@ -3971,6 +3974,10 @@ struct BarApp {
     requested_at: Instant,
     resize_retries: u8,
     prompt_open: bool,
+    #[cfg(target_os = "linux")]
+    hyprland_placement: Option<tokio::sync::watch::Sender<()>>,
+    #[cfg(target_os = "linux")]
+    mapped_size: Option<Vec2>,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -4029,6 +4036,10 @@ impl BarApp {
             requested_at: Instant::now(),
             resize_retries: 0,
             prompt_open: false,
+            #[cfg(target_os = "linux")]
+            hyprland_placement: None,
+            #[cfg(target_os = "linux")]
+            mapped_size: None,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -4112,6 +4123,10 @@ impl BarApp {
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
             if visible {
+                #[cfg(target_os = "linux")]
+                {
+                    self.mapped_size = None;
+                }
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 if self.keep_on_top == Some(true) {
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
@@ -8445,6 +8460,14 @@ impl eframe::App for BarApp {
         let p = self.palette;
         self.drain_events(&ctx);
 
+        #[cfg(target_os = "linux")]
+        if let Some(placement) = &self.hyprland_placement {
+            let size = ui.max_rect().size();
+            if self.state.bar_visible && self.mapped_size != Some(size) {
+                self.mapped_size = Some(size);
+                placement.send_replace(());
+            }
+        }
         let now = Instant::now();
         self.position_tracker
             .observe(ctx.input(|i| i.viewport().outer_rect), now);
@@ -8665,7 +8688,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let initial_position = restored_position.map(|p| BarPosition { x: p.x, y: p.y });
     let mut viewport = ViewportBuilder::default()
         .with_title("freefall")
-        .with_app_id("freefall-bar")
+        .with_app_id(BAR_APP_ID)
         .with_icon(icon)
         .with_inner_size(initial_size)
         .with_min_inner_size(initial_size)
@@ -8684,6 +8707,9 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
 
     let palette = Palette::for_theme(opts.bar_theme());
     let shutdown_tx = action_tx.clone();
+    #[cfg(target_os = "linux")]
+    let placement = (is_wayland_window_session() && current_compositor() == Compositor::Hyprland)
+        .then(|| hyprland::start(&runtime));
     let ui_result = eframe::run_native(
         "freefall",
         native_options,
@@ -8717,7 +8743,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 mark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
-            Ok(Box::new(BarApp::new(
+            let app = BarApp::new(
                 opts,
                 wordmark_light,
                 wordmark_dark,
@@ -8728,7 +8754,13 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 state_path,
                 initial_position,
                 tray,
-            )))
+            );
+            #[cfg(target_os = "linux")]
+            let app = BarApp {
+                hyprland_placement: placement,
+                ..app
+            };
+            Ok(Box::new(app))
         }),
     );
 
