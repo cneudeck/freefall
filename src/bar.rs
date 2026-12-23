@@ -610,6 +610,7 @@ pub enum BarAction {
         approved: bool,
     },
     PauseActions(bool),
+    SetMode(Mode),
     SetMic(bool),
     SetOverlayVisible(bool),
     Disconnect,
@@ -818,6 +819,10 @@ pub struct SettingsEditor {
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
     pub ios_view: IosView,
+    pub ios_usb: Option<bool>,
+    pub ios_wda_url: String,
+    pub ios_mjpeg_url: String,
+    pub ios_wda_bundle_id: String,
     windows_action_speed: crate::config::ActionSpeed,
     pub monitors: Monitors,
     pub context: String,
@@ -888,6 +893,10 @@ impl SettingsEditor {
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
             ios_view: cfg.ios_view.unwrap_or_default(),
+            ios_usb: cfg.ios_usb,
+            ios_wda_url: cfg.ios_wda_url.clone().unwrap_or_default(),
+            ios_mjpeg_url: cfg.ios_mjpeg_url.clone().unwrap_or_default(),
+            ios_wda_bundle_id: cfg.ios_wda_bundle_id.clone().unwrap_or_default(),
             windows_action_speed: cfg.windows_action_speed.unwrap_or_default(),
             monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
@@ -984,6 +993,25 @@ impl SettingsEditor {
         } else {
             self.speaker_device.clone()
         };
+        let ios_wda_url = if base.ios_wda_url.as_deref() == Some(self.ios_wda_url.as_str()) {
+            base.ios_wda_url.clone()
+        } else {
+            let trimmed = self.ios_wda_url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let ios_mjpeg_url = if base.ios_mjpeg_url.as_deref() == Some(self.ios_mjpeg_url.as_str()) {
+            base.ios_mjpeg_url.clone()
+        } else {
+            let trimmed = self.ios_mjpeg_url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let ios_wda_bundle_id =
+            if base.ios_wda_bundle_id.as_deref() == Some(self.ios_wda_bundle_id.as_str()) {
+                base.ios_wda_bundle_id.clone()
+            } else {
+                let trimmed = self.ios_wda_bundle_id.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
             windows_show_hotkey: self.windows_show_hotkey.clone(),
@@ -1036,8 +1064,10 @@ impl SettingsEditor {
                 PlannerConfig::default(),
             ),
             rtc_http_proxy: base.rtc_http_proxy.clone(),
-            ios_wda_url: base.ios_wda_url.clone(),
-            ios_mjpeg_url: base.ios_mjpeg_url.clone(),
+            ios_wda_url,
+            ios_mjpeg_url,
+            ios_usb: self.ios_usb,
+            ios_wda_bundle_id,
             ios_view: merge_setting(base.ios_view, self.ios_view, IosView::default()),
             windows_action_speed: merge_setting(
                 base.windows_action_speed,
@@ -1302,6 +1332,16 @@ fn format_compact_number(value: f64) -> String {
     }
 }
 
+fn host_desktop_mode_for(mode: Mode) -> Option<Mode> {
+    if cfg!(target_os = "linux") && matches!(mode, Mode::Linux | Mode::Ios) {
+        Some(Mode::Linux)
+    } else if cfg!(windows) && matches!(mode, Mode::Windows | Mode::Ios) {
+        Some(Mode::Windows)
+    } else {
+        None
+    }
+}
+
 fn detected_compositor(mode: Mode) -> Compositor {
     if mode == Mode::Linux {
         current_compositor()
@@ -1432,6 +1472,7 @@ enum ActionControl {
 #[derive(Debug)]
 pub struct BarState {
     pub base_opts: Options,
+    host_desktop_mode: Option<Mode>,
     compositor: Compositor,
     layer_shell_available: bool,
     pub connection: ConnectionState,
@@ -1488,6 +1529,7 @@ impl BarState {
     }
 
     fn with_compositor(opts: Options, compositor: Compositor) -> Self {
+        let host_desktop_mode = host_desktop_mode_for(opts.mode);
         let mic = opts.mic();
         let system_audio = opts.system_audio();
         let wake_word = opts.wake_word_enabled();
@@ -1506,6 +1548,7 @@ impl BarState {
         Self {
             compositor,
             layer_shell_available,
+            host_desktop_mode,
             base_opts: opts,
             connection: ConnectionState::Disconnected,
             auth_status: AuthStatus::Unknown,
@@ -1553,6 +1596,29 @@ impl BarState {
             #[cfg(any(windows, test))]
             shortcuts: windows_shortcuts::Bindings::default(),
         }
+    }
+
+    /// Whether the bar can switch between the host desktop mode and iPhone (`Mode::Ios`).
+    pub fn can_switch_ios(&self) -> bool {
+        self.host_desktop_mode.is_some()
+    }
+
+    /// Toggle between the host desktop mode and iPhone (`Mode::Ios`) while disconnected.
+    pub fn toggle_ios_mode(&mut self) -> Option<BarAction> {
+        let desktop = self.host_desktop_mode?;
+        if self.is_active() {
+            return None;
+        }
+        let next = if self.base_opts.mode == Mode::Ios {
+            desktop
+        } else {
+            Mode::Ios
+        };
+        self.base_opts.mode = next;
+        self.compositor = detected_compositor(next);
+        self.layer_shell_available = typewriter_supported_for(next, self.compositor);
+        self.overlay = self.base_opts.overlay() && next != Mode::Android;
+        Some(BarAction::SetMode(next))
     }
 
     /// Promote only the controls the user explicitly chose to remember.
@@ -3003,7 +3069,7 @@ impl DriverPrefs {
     fn session_options(&self, base_opts: &Options, prompt: Option<String>, mic: bool) -> Options {
         let mut session_opts = base_opts.clone();
         session_opts.set_mic(mic);
-        session_opts.set_system_audio(self.system_audio);
+        session_opts.set_system_audio(self.system_audio && system_audio_supported(base_opts.mode));
         session_opts.set_overlay(self.overlay);
         session_opts.set_share_hyprland_bindings(self.hyprland_bindings);
         session_opts.set_monitors(self.monitors.clone());
@@ -3529,6 +3595,12 @@ fn spawn_driver(
                                 emit_session(&events, &repaint, SessionEvent::Log(
                                     "Session closed before the action control changed".into(),
                                 ));
+                            }
+                        }
+                        BarAction::SetMode(mode) => {
+                            if active.is_none() {
+                                base_opts.mode = mode;
+                                prefs.overlay = base_opts.overlay() && mode != Mode::Android;
                             }
                         }
                         BarAction::SetMic(enabled) => {
@@ -5401,6 +5473,30 @@ impl BarApp {
                 })
                 .rect
                 .right();
+            if self.state.can_switch_ios() {
+                let mut ios_selected = self.state.base_opts.mode == Mode::Ios;
+                let ios_btn = toggle_chip(
+                    ui,
+                    &p,
+                    &mut ios_selected,
+                    "iPhone",
+                    !self.state.is_active(),
+                    false,
+                )
+                .on_hover_text(if self.state.is_active() {
+                    "Disconnect before switching between desktop and iPhone"
+                } else if ios_selected {
+                    "Click to return to desktop mode"
+                } else {
+                    "Control a connected iPhone via WebDriverAgent (opens live mirror window)"
+                });
+                drag_left = ios_btn.rect.right();
+                if ios_btn.clicked()
+                    && let Some(action) = self.state.toggle_ios_mode()
+                {
+                    self.dispatch(action);
+                }
+            }
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let (label, tint) = if self.state.session_context_dirty() {
                     ("Context modified", p.warning_tint())
@@ -6625,6 +6721,113 @@ impl BarApp {
                     }
                 });
             });
+
+            #[cfg(target_os = "linux")]
+            ui.horizontal(|ui| {
+                row_label(ui, p, "Phone link");
+                segmented(ui, p, |ui| {
+                    for (usb, label, hint) in [
+                        (
+                            None,
+                            "auto",
+                            "Use configured WDA URL if set, otherwise detect local WDA or auto-start over USB",
+                        ),
+                        (
+                            Some(true),
+                            "USB",
+                            "Automatically start go-ios tunnel, WebDriverAgent, and local USB forwards on Connect",
+                        ),
+                        (
+                            Some(false),
+                            "URL",
+                            "Connect directly to the WDA URL below without starting USB helpers",
+                        ),
+                    ] {
+                        let tint = if s.ios_usb == usb {
+                            p.segment_on()
+                        } else {
+                            p.segment_off()
+                        };
+                        if button(ui, label, tint, Lead::None, true, ButtonSpec::SEGMENT)
+                            .on_hover_text(hint)
+                            .clicked()
+                            && s.ios_usb != usb
+                        {
+                            s.ios_usb = usb;
+                            *save_immediate = true;
+                        }
+                    }
+                });
+            });
+
+            #[cfg(target_os = "linux")]
+            if s.ios_usb != Some(false) {
+                ui.horizontal(|ui| {
+                    row_label(ui, p, "WDA bundle ID");
+                    let resp = ui
+                        .add_sized(
+                            Vec2::new(340.0, 24.0),
+                            TextEdit::singleline(&mut s.ios_wda_bundle_id)
+                                .font(FontId::proportional(12.5))
+                                .hint_text(
+                                    RichText::new("Auto-detect WebDriverAgentRunner")
+                                        .color(p.faint),
+                                ),
+                        )
+                        .on_hover_text(
+                            "Optional signed WebDriverAgent runner bundle ID on the iPhone; leave blank to auto-detect",
+                        );
+                    if resp.changed() {
+                        *mark_debounced = true;
+                    }
+                    if resp.lost_focus() && s.dirty_since.is_some() {
+                        *save_immediate = true;
+                    }
+                });
+            }
+
+            if s.ios_usb != Some(true) {
+                ui.horizontal(|ui| {
+                    row_label(ui, p, "WDA URL");
+                    let resp = ui
+                        .add_sized(
+                            Vec2::new(340.0, 24.0),
+                            TextEdit::singleline(&mut s.ios_wda_url)
+                                .font(FontId::proportional(12.5))
+                                .hint_text(RichText::new("http://127.0.0.1:8100").color(p.faint)),
+                        )
+                        .on_hover_text(
+                            "WebDriverAgent HTTP base URL (leave blank for default/auto)",
+                        );
+                    if resp.changed() {
+                        *mark_debounced = true;
+                    }
+                    if resp.lost_focus() && s.dirty_since.is_some() {
+                        *save_immediate = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    row_label(ui, p, "MJPEG URL");
+                    let resp = ui
+                        .add_sized(
+                            Vec2::new(340.0, 24.0),
+                            TextEdit::singleline(&mut s.ios_mjpeg_url)
+                                .font(FontId::proportional(12.5))
+                                .hint_text(
+                                    RichText::new("Auto (port 9100) or \"off\"").color(p.faint),
+                                ),
+                        )
+                        .on_hover_text(
+                            "Optional WebDriverAgent MJPEG stream URL, or \"off\" to use /screenshot",
+                        );
+                    if resp.changed() {
+                        *mark_debounced = true;
+                    }
+                    if resp.lost_focus() && s.dirty_since.is_some() {
+                        *save_immediate = true;
+                    }
+                });
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -13631,6 +13834,80 @@ mod tests {
         cli.load_session_config_in(Some(dir.path()))?;
         assert_eq!(cli.ios_view(), IosView::Text);
         assert!(cli.cli_config_override_flags().contains(&"--ios-view"));
+        Ok(())
+    }
+
+    #[test]
+    fn bar_toggles_between_desktop_and_ios_only_when_disconnected() {
+        let desktop = if cfg!(target_os = "linux") {
+            "linux"
+        } else if cfg!(windows) {
+            "windows"
+        } else {
+            return;
+        };
+        let opts = Options::parse_from(["freefall", "--mode", desktop, "--bar", "--no-mic"]);
+        let mut state = BarState::new(opts);
+        assert!(state.can_switch_ios());
+        assert_eq!(state.toggle_ios_mode(), Some(BarAction::SetMode(Mode::Ios)));
+        assert_eq!(state.base_opts.mode, Mode::Ios);
+
+        // Switching is blocked while connected/connecting.
+        state.connection = ConnectionState::Connected;
+        assert_eq!(state.toggle_ios_mode(), None);
+        assert_eq!(state.base_opts.mode, Mode::Ios);
+
+        // Switching back works once disconnected.
+        state.connection = ConnectionState::Disconnected;
+        let expected_desktop = if cfg!(target_os = "linux") {
+            Mode::Linux
+        } else {
+            Mode::Windows
+        };
+        assert_eq!(
+            state.toggle_ios_mode(),
+            Some(BarAction::SetMode(expected_desktop))
+        );
+        assert_eq!(state.base_opts.mode, expected_desktop);
+
+        // Sandbox and Android bars do not offer desktop <-> iOS switching.
+        let sandbox = BarState::new(Options::parse_from([
+            "freefall", "--mode", "sandbox", "--bar", "--no-mic",
+        ]));
+        assert!(!sandbox.can_switch_ios());
+    }
+
+    #[test]
+    fn bar_settings_persist_ios_usb_and_urls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall/config.toml");
+        let mut opts = Options::parse_from(["freefall", "--mode", "ios", "--bar", "--no-mic"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        state.settings.ios_usb = Some(true);
+        state.settings.ios_wda_bundle_id = "ai.railbird.WebDriverAgentRunner.xctrunner".into();
+        state.settings.ios_wda_url = "http://127.0.0.1:18100".into();
+        state.settings.ios_mjpeg_url = "http://127.0.0.1:19100".into();
+        let saved = state.settings.save_now().expect("save ios settings");
+        assert_eq!(saved.ios_usb, Some(true));
+        assert_eq!(
+            saved.ios_wda_bundle_id.as_deref(),
+            Some("ai.railbird.WebDriverAgentRunner.xctrunner")
+        );
+        let on_disk = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(on_disk.ios_usb, Some(true));
+        assert_eq!(
+            on_disk.ios_wda_bundle_id.as_deref(),
+            Some("ai.railbird.WebDriverAgentRunner.xctrunner")
+        );
+        assert_eq!(
+            on_disk.ios_wda_url.as_deref(),
+            Some("http://127.0.0.1:18100")
+        );
+        assert_eq!(
+            on_disk.ios_mjpeg_url.as_deref(),
+            Some("http://127.0.0.1:19100")
+        );
         Ok(())
     }
 }
