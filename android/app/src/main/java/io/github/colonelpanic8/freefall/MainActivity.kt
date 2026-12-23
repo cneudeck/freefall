@@ -125,6 +125,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onLiveMicChange = controller.settings::setLiveMic,
                     onEffortChange = controller.settings::setEffort,
+                    onCustomInstructionsChange = controller.settings::setCustomInstructions,
                     onPreferredRouteChange = { first ->
                         controller.settings.setBackends(if (first == "portal") listOf("portal", "shizuku") else listOf("shizuku", "portal"))
                         controller.refreshScreenControl()

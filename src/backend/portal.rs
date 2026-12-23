@@ -327,11 +327,7 @@ pub struct PortalCapture {
 impl PortalCapture {
     fn start(pw_fd: OwnedFd, stream: &PortalStream, session: Arc<SessionCloser>) -> Result<Self> {
         let node_id = stream.pipe_wire_node_id();
-        let logical_rect = match (stream.position(), stream.size()) {
-            (Some((x, y)), Some((w, h))) if w > 0 && h > 0 => Some((x, y, w as u32, h as u32)),
-            (None, Some((w, h))) if w > 0 && h > 0 => Some((0, 0, w as u32, h as u32)),
-            _ => None,
-        };
+        let logical_rect = StreamGeometry::from(stream).logical_rect();
         let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
         let (quit_tx, quit_rx) = pw_channel::channel::<()>();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<()>>();
@@ -655,43 +651,183 @@ impl From<&ReisRegion> for EiRegion {
     }
 }
 
-pub(crate) fn select_ei_region<'a>(
-    regions: &'a [EiRegion],
-    mapping_id: Option<&str>,
-    logical_rect: Option<(i32, i32, u32, u32)>,
-) -> Option<&'a EiRegion> {
-    if let Some(id) = mapping_id
-        && let Some(found) = regions.iter().find(|r| r.mapping_id.as_deref() == Some(id))
-    {
-        return Some(found);
-    }
-    if let Some((x, y, w, h)) = logical_rect
-        && x >= 0
-        && y >= 0
-        && let Some(found) = regions
-            .iter()
-            .find(|r| r.x == x as u32 && r.y == y as u32 && r.width == w && r.height == h)
-    {
-        return Some(found);
-    }
-    regions.first()
+/// Stream placement as the portal reported it. KDE omits the position for workspace and
+/// rectangular-region shares, so a missing one does not imply the origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StreamGeometry {
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
 }
 
-pub(crate) fn map_cursor_to_region(
+impl From<&PortalStream> for StreamGeometry {
+    fn from(stream: &PortalStream) -> Self {
+        Self {
+            position: stream.position(),
+            size: stream
+                .size()
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .map(|(w, h)| (w as u32, h as u32)),
+        }
+    }
+}
+
+impl StreamGeometry {
+    fn logical_rect(self) -> Option<(i32, i32, u32, u32)> {
+        let (x, y) = self.position.unwrap_or_default();
+        self.size.map(|(w, h)| (x, y, w, h))
+    }
+}
+
+/// A rectangle in the EIS server's logical coordinate space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EiRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl From<&EiRegion> for EiRect {
+    fn from(r: &EiRegion) -> Self {
+        Self {
+            x: f64::from(r.x),
+            y: f64::from(r.y),
+            width: f64::from(r.width),
+            height: f64::from(r.height),
+        }
+    }
+}
+
+impl From<(i32, i32, u32, u32)> for EiRect {
+    fn from((x, y, width, height): (i32, i32, u32, u32)) -> Self {
+        Self {
+            x: f64::from(x),
+            y: f64::from(y),
+            width: f64::from(width),
+            height: f64::from(height),
+        }
+    }
+}
+
+impl EiRect {
+    fn union(self, other: Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Self {
+            x,
+            y,
+            width: (self.x + self.width).max(other.x + other.width) - x,
+            height: (self.y + self.height).max(other.y + other.height) - y,
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.x < other.x + other.width
+            && other.x < self.x + self.width
+            && self.y < other.y + other.height
+            && other.y < self.y + self.height
+    }
+
+    fn contains(self, (x, y): (f64, f64)) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    /// The nearest addressable point. The right and bottom edges are exclusive.
+    fn clamp(self, (x, y): (f64, f64)) -> (f64, f64) {
+        (
+            x.clamp(self.x, self.x + (self.width - 1.0).max(0.0)),
+            y.clamp(self.y, self.y + (self.height - 1.0).max(0.0)),
+        )
+    }
+
+    fn map_cursor(self, cursor: Cursor, screen: Screen) -> (f64, f64) {
+        let fx = (f64::from(cursor.x) + 0.5) / f64::from(screen.width.max(1));
+        let fy = (f64::from(cursor.y) + 0.5) / f64::from(screen.height.max(1));
+        self.clamp((self.x + fx * self.width, self.y + fy * self.height))
+    }
+}
+
+/// What the video stream shows, in terms of EIS regions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum EiTarget {
+    /// One region, looked up on every move so a replaced device's geometry is honored.
+    Region,
+    /// Part of the desktop that may span several regions.
+    Desktop(EiRect),
+}
+
+fn paired_ei_region<'a>(regions: &'a [EiRegion], mapping_id: Option<&str>) -> Option<&'a EiRegion> {
+    mapping_id
+        .and_then(|id| regions.iter().find(|r| r.mapping_id.as_deref() == Some(id)))
+        .or(match regions {
+            [only] => Some(only),
+            _ => None,
+        })
+}
+
+/// Fails rather than guesses when the stream cannot be placed among several regions.
+pub(crate) fn locate_stream(
+    regions: &[EiRegion],
+    mapping_id: Option<&str>,
+    stream: StreamGeometry,
+) -> Result<EiTarget> {
+    // Fractional scaling can round the portal's size and the regions differently.
+    const ROUNDING: f64 = 2.0;
+
+    if paired_ei_region(regions, mapping_id).is_some() {
+        return Ok(EiTarget::Region);
+    }
+    let rect = stream.logical_rect().map(EiRect::from);
+    let Some(desktop) = regions.iter().map(EiRect::from).reduce(EiRect::union) else {
+        return rect
+            .map(EiTarget::Desktop)
+            .context("EIS pointer device reported no coordinate region");
+    };
+    if let Some(rect) = rect {
+        if (rect.width - desktop.width).abs() <= ROUNDING
+            && (rect.height - desktop.height).abs() <= ROUNDING
+        {
+            return Ok(EiTarget::Desktop(desktop));
+        }
+        if stream.position.is_some() && regions.iter().any(|r| rect.overlaps(r.into())) {
+            return Ok(EiTarget::Desktop(rect));
+        }
+    }
+    bail!(
+        "cannot place the shared stream ({stream:?}) among {} EIS regions",
+        regions.len()
+    )
+}
+
+/// Maps a video-frame cursor to a point the EIS server will accept. Servers silently drop
+/// motion outside every region, so a point in a layout gap moves to the nearest one.
+pub(crate) fn map_cursor_to_regions(
     cursor: Cursor,
     screen: Screen,
-    region: &EiRegion,
-) -> (f32, f32) {
-    let sw = f64::from(screen.width.max(1));
-    let sh = f64::from(screen.height.max(1));
-    let rw = f64::from(region.width.max(1));
-    let rh = f64::from(region.height.max(1));
-    let local_x = (((f64::from(cursor.x) + 0.5) / sw) * rw).clamp(0.0, (rw - 1.0).max(0.0));
-    let local_y = (((f64::from(cursor.y) + 0.5) / sh) * rh).clamp(0.0, (rh - 1.0).max(0.0));
-    (
-        region.x as f32 + local_x as f32,
-        region.y as f32 + local_y as f32,
-    )
+    regions: &[EiRegion],
+    mapping_id: Option<&str>,
+    target: EiTarget,
+) -> Result<(f32, f32)> {
+    let (x, y) = match target {
+        EiTarget::Region => {
+            let region = paired_ei_region(regions, mapping_id)
+                .context("EIS region for the shared stream is gone")?;
+            EiRect::from(region).map_cursor(cursor, screen)
+        }
+        EiTarget::Desktop(rect) => {
+            let point = rect.map_cursor(cursor, screen);
+            let distance = |r: &EiRect| {
+                let (x, y) = r.clamp(point);
+                (x - point.0).powi(2) + (y - point.1).powi(2)
+            };
+            let rects = regions.iter().map(EiRect::from);
+            rects
+                .clone()
+                .find(|r| r.contains(point))
+                .or_else(|| rects.min_by(|a, b| distance(a).total_cmp(&distance(b))))
+                .map_or(point, |r| r.clamp(point))
+        }
+    };
+    Ok((x as f32, y as f32))
 }
 
 pub(crate) fn map_cursor_to_logical(
@@ -858,6 +994,10 @@ struct EisDeviceSlot {
 }
 
 impl EisDeviceSlot {
+    fn regions(&self) -> Vec<EiRegion> {
+        self.device.regions().iter().map(EiRegion::from).collect()
+    }
+
     // One EIS device may back several slots, so emulation state is tracked per device.
     fn ensure_emulating(
         &self,
@@ -883,7 +1023,7 @@ struct EisActor {
     sequence: u32,
     grants: PortalGrants,
     mapping_id: Option<String>,
-    logical_rect: Option<(i32, i32, u32, u32)>,
+    target: EiTarget,
     pointer_abs: Option<EisDeviceSlot>,
     button: Option<EisDeviceSlot>,
     scroll: Option<EisDeviceSlot>,
@@ -1091,20 +1231,13 @@ impl EisActor {
                         &self.connection,
                         &mut self.sequence,
                     )?;
-                    let regions: Vec<EiRegion> =
-                        slot.device.regions().iter().map(EiRegion::from).collect();
-                    let fallback = self.logical_rect.map(|(x, y, w, h)| EiRegion {
-                        x: x.max(0) as u32,
-                        y: y.max(0) as u32,
-                        width: w,
-                        height: h,
-                        mapping_id: None,
-                    });
-                    let region =
-                        select_ei_region(&regions, self.mapping_id.as_deref(), self.logical_rect)
-                            .or(fallback.as_ref())
-                            .context("EIS pointer device reported no coordinate region")?;
-                    let (x, y) = map_cursor_to_region(cursor, screen, region);
+                    let (x, y) = map_cursor_to_regions(
+                        cursor,
+                        screen,
+                        &slot.regions(),
+                        self.mapping_id.as_deref(),
+                        self.target,
+                    )?;
                     let ptr = slot
                         .device
                         .interface::<ei::PointerAbsolute>()
@@ -1293,7 +1426,7 @@ async fn run_eis_actor(
     eis_fd: OwnedFd,
     grants: PortalGrants,
     mapping_id: Option<String>,
-    logical_rect: Option<(i32, i32, u32, u32)>,
+    geometry: StreamGeometry,
     mut rx: mpsc::Receiver<EisCommand>,
     ready_tx: oneshot::Sender<Result<()>>,
 ) {
@@ -1316,7 +1449,7 @@ async fn run_eis_actor(
             sequence: 0,
             grants,
             mapping_id,
-            logical_rect,
+            target: EiTarget::Region,
             pointer_abs: None,
             button: None,
             scroll: None,
@@ -1349,6 +1482,10 @@ async fn run_eis_actor(
             "EIS server advertised no usable {} device(s)",
             missing.join(" or ")
         );
+        if let Some(pointer) = &actor.pointer_abs {
+            actor.target =
+                locate_stream(&pointer.regions(), actor.mapping_id.as_deref(), geometry)?;
+        }
         Ok::<_, anyhow::Error>((actor, events))
     }
     .await;
@@ -1396,7 +1533,7 @@ impl EisClient {
         eis_fd: OwnedFd,
         grants: PortalGrants,
         mapping_id: Option<String>,
-        logical_rect: Option<(i32, i32, u32, u32)>,
+        geometry: StreamGeometry,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<EisCommand>(32);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
@@ -1405,12 +1542,7 @@ impl EisClient {
             .name("eis-input".into())
             .spawn(move || {
                 runtime.block_on(run_eis_actor(
-                    eis_fd,
-                    grants,
-                    mapping_id,
-                    logical_rect,
-                    rx,
-                    ready_tx,
+                    eis_fd, grants, mapping_id, geometry, rx, ready_tx,
                 ));
             })
             .context("Failed to spawn EIS input thread")?;
@@ -1982,7 +2114,7 @@ async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
                 eis_fd,
                 grants,
                 stream.mapping_id().map(ToOwned::to_owned),
-                logical_rect,
+                StreamGeometry::from(&stream),
             )
             .await
             {
@@ -2132,42 +2264,178 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn select_ei_region_prefers_mapping_id_then_logical_rect_and_maps_coordinates() {
-        let regions = vec![
-            EiRegion {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                mapping_id: Some("left".into()),
-            },
-            EiRegion {
-                x: 1920,
-                y: 0,
-                width: 2560,
-                height: 1440,
-                mapping_id: Some("right".into()),
-            },
-        ];
-        assert_eq!(
-            select_ei_region(&regions, Some("right"), Some((0, 0, 1920, 1080))),
-            Some(&regions[1])
-        );
-        assert_eq!(
-            select_ei_region(&regions, Some("unknown"), Some((1920, 0, 2560, 1440))),
-            Some(&regions[1])
-        );
-        assert_eq!(select_ei_region(&regions, None, None), Some(&regions[0]));
+    fn region(x: u32, y: u32, width: u32, height: u32) -> EiRegion {
+        EiRegion {
+            x,
+            y,
+            width,
+            height,
+            mapping_id: None,
+        }
+    }
 
+    fn geometry(position: Option<(i32, i32)>, size: (u32, u32)) -> StreamGeometry {
+        StreamGeometry {
+            position,
+            size: Some(size),
+        }
+    }
+
+    /// Resolves the target and maps one frame point, as the EIS actor does.
+    fn eis_point(
+        regions: &[EiRegion],
+        mapping_id: Option<&str>,
+        stream: StreamGeometry,
+        frame: (u32, u32),
+        (x, y): (u32, u32),
+    ) -> Result<(f32, f32)> {
         let screen = Screen {
-            width: 1280,
-            height: 720,
+            width: frame.0,
+            height: frame.1,
             ink: false,
         };
-        let (x, y) = map_cursor_to_region(Cursor { x: 640, y: 360 }, screen, &regions[1]);
-        assert!((x - (1920.0 + 1281.0)).abs() <= 2.0, "got x={x}");
-        assert!((y - 721.0).abs() <= 2.0, "got y={y}");
+        let target = locate_stream(regions, mapping_id, stream)?;
+        let point = map_cursor_to_regions(Cursor { x, y }, screen, regions, mapping_id, target)?;
+        assert!(
+            regions.is_empty()
+                || regions.iter().any(|r| {
+                    let (x, y) = (f64::from(point.0), f64::from(point.1));
+                    x >= f64::from(r.x)
+                        && x < f64::from(r.x) + f64::from(r.width)
+                        && y >= f64::from(r.y)
+                        && y < f64::from(r.y) + f64::from(r.height)
+                }),
+            "{point:?} is outside every region and would be dropped"
+        );
+        Ok(point)
+    }
+
+    fn assert_near(got: (f32, f32), want: (f32, f32), tolerance: f32) {
+        assert!(
+            (got.0 - want.0).abs() <= tolerance && (got.1 - want.1).abs() <= tolerance,
+            "got {got:?}, want {want:?}"
+        );
+    }
+
+    // The layout and region order reported in issue #105.
+    fn kde_workspace() -> Vec<EiRegion> {
+        vec![
+            region(5120, 1440, 1920, 1080),
+            region(0, 1440, 5120, 1440),
+            region(0, 0, 2560, 1440),
+            region(2560, 0, 2560, 1440),
+        ]
+    }
+
+    #[test]
+    fn kde_full_workspace_points_reach_the_monitor_under_the_cursor() -> Result<()> {
+        let regions = kde_workspace();
+        let stream = geometry(None, (7040, 2880));
+        for (frame, cursor, want) in [
+            ((2640, 1080), (952, 849), (2540.0, 2265.0)),
+            ((1760, 720), (315, 205), (1262.0, 822.0)),
+            ((1760, 720), (960, 180), (3842.0, 722.0)),
+            ((1760, 720), (1520, 495), (6082.0, 1982.0)),
+        ] {
+            let got = eis_point(&regions, None, stream, frame, cursor)?;
+            assert_near(got, want, 1.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_points_on_a_shared_edge_stay_on_their_own_monitor() -> Result<()> {
+        let regions = kde_workspace();
+        let stream = geometry(None, (7040, 2880));
+        let at = |cursor| eis_point(&regions, None, stream, (7040, 2880), cursor);
+        assert_near(at((5119, 2000))?, (5119.0, 2000.5), 0.01);
+        assert_near(at((5120, 2000))?, (5120.5, 2000.5), 0.01);
+        assert_near(at((2559, 1439))?, (2559.0, 1439.0), 0.01);
+        assert_near(at((2560, 1440))?, (2560.5, 1440.5), 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_points_in_layout_gaps_move_to_the_nearest_monitor() -> Result<()> {
+        let regions = kde_workspace();
+        let stream = geometry(None, (7040, 2880));
+        let at = |cursor| eis_point(&regions, None, stream, (1760, 720), cursor);
+        // Above eDP-1, closer to it than to DP-11.
+        assert_near(at((1700, 350))?, (6802.0, 1440.0), 0.01);
+        // Right of DP-11, far above eDP-1.
+        assert_near(at((1300, 20))?, (5119.0, 82.0), 0.01);
+        // Below eDP-1.
+        assert_near(at((1759, 719))?, (7038.0, 2519.0), 0.01);
+        assert_near(at((0, 0))?, (2.0, 2.0), 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_origin_comes_from_the_regions() -> Result<()> {
+        // Logical sizes of a 150% 4K and a 100% 1080p monitor, away from the origin.
+        let regions = [region(3060, 200, 1920, 1080), region(500, 200, 2560, 1440)];
+        for position in [None, Some((0, 0)), Some((-2560, 0))] {
+            // One pixel short, as fractional scaling can round it.
+            let stream = geometry(position, (4479, 1440));
+            let at = |cursor| eis_point(&regions, None, stream, (2240, 720), cursor);
+            assert_near(at((640, 360))?, (1781.0, 921.0), 1.0);
+            assert_near(at((1760, 270))?, (4021.0, 741.0), 1.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn positioned_streams_map_within_their_own_rectangle() -> Result<()> {
+        let regions = kde_workspace();
+        let monitor = geometry(Some((2560, 0)), (2560, 1440));
+        let at = |cursor| eis_point(&regions, None, monitor, (1280, 720), cursor);
+        assert_near(at((0, 0))?, (2561.0, 1.0), 0.01);
+        assert_near(at((1279, 719))?, (5119.0, 1439.0), 0.01);
+
+        let straddling = geometry(Some((1560, 440)), (2000, 1000));
+        let at = |cursor| eis_point(&regions, None, straddling, (1440, 720), cursor);
+        assert_near(at((360, 360))?, (2060.7, 940.7), 0.1);
+        assert_near(at((1080, 360))?, (3060.7, 940.7), 0.1);
+        Ok(())
+    }
+
+    #[test]
+    fn paired_and_sole_regions_take_the_whole_frame() -> Result<()> {
+        let mut regions = [region(0, 0, 1920, 1080), region(1920, 0, 2560, 1440)];
+        regions[0].mapping_id = Some("left".into());
+        regions[1].mapping_id = Some("right".into());
+        let stream = geometry(Some((0, 0)), (1920, 1080));
+        let frame = (1280, 720);
+
+        let point = eis_point(&regions, Some("right"), stream, frame, (640, 360))?;
+        assert_near(point, (3201.0, 721.0), 0.01);
+        let unknown_id = eis_point(&regions, Some("other"), stream, frame, (640, 360))?;
+        assert_near(unknown_id, (960.75, 540.75), 0.01);
+
+        for stream in [StreamGeometry::default(), geometry(None, (3840, 2160))] {
+            let sole = eis_point(&regions[1..], None, stream, frame, (640, 360))?;
+            assert_near(sole, (3201.0, 721.0), 0.01);
+            let corner = eis_point(&regions[1..], None, stream, frame, (9999, 9999))?;
+            assert_near(corner, (4479.0, 1439.0), 0.01);
+        }
+
+        let point = eis_point(&[], None, stream, frame, (640, 360))?;
+        assert_near(point, (960.75, 540.75), 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn unplaceable_streams_are_rejected_instead_of_guessed() {
+        let regions = kde_workspace();
+        for stream in [
+            // A KDE rectangular-region share has a size but no position.
+            geometry(None, (800, 600)),
+            geometry(Some((-1920, 0)), (1920, 1080)),
+            StreamGeometry::default(),
+        ] {
+            assert!(locate_stream(&regions, None, stream).is_err(), "{stream:?}");
+        }
+        assert!(locate_stream(&[], None, StreamGeometry::default()).is_err());
     }
 
     #[test]

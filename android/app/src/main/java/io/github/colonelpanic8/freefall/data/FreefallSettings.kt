@@ -27,6 +27,7 @@ enum class TtsMode {
 data class SettingsSnapshot(
     val liveMic: Boolean = true,
     val effort: String = "low",
+    val customInstructions: String = "",
     val backends: List<String> = listOf("shizuku", "portal"),
     val virtualDisplay: Boolean = false,
     val assistantHandsFree: Boolean = true,
@@ -64,6 +65,16 @@ class FreefallSettings(
         if (effort !in EFFORTS) return
         prefs.edit { putString(KEY_EFFORT, effort) }
         mutable.value = mutable.value.copy(effort = effort)
+    }
+
+    /** Sent to Skydive at the start of every session. Blank text removes the setting. */
+    fun setCustomInstructions(text: String) {
+        val trimmed = text.trim()
+        if (trimmed == current.customInstructions) return
+        prefs.edit {
+            if (trimmed.isEmpty()) remove(KEY_CUSTOM_INSTRUCTIONS) else putString(KEY_CUSTOM_INSTRUCTIONS, trimmed)
+        }
+        mutable.value = mutable.value.copy(customInstructions = trimmed)
     }
 
     fun setBackends(backends: List<String>) {
@@ -192,6 +203,7 @@ class FreefallSettings(
         return SettingsSnapshot(
             liveMic = prefs.getBoolean(KEY_LIVE_MIC, true),
             effort = effort,
+            customInstructions = prefs.getString(KEY_CUSTOM_INSTRUCTIONS, null).orEmpty().trim(),
             backends = backends,
             virtualDisplay = prefs.getBoolean(KEY_VIRTUAL_DISPLAY, false),
             assistantHandsFree = prefs.getBoolean(KEY_ASSISTANT_HANDS_FREE, true),
@@ -215,6 +227,7 @@ class FreefallSettings(
         private const val FILE = "freefall.settings"
         private const val KEY_LIVE_MIC = "live_mic"
         private const val KEY_EFFORT = "effort"
+        private const val KEY_CUSTOM_INSTRUCTIONS = "custom_instructions"
         private const val KEY_BACKENDS = "backends"
         private const val KEY_VIRTUAL_DISPLAY = "virtual_display"
         private const val KEY_ASSISTANT_HANDS_FREE = "assistant_hands_free"

@@ -740,6 +740,7 @@ class FreefallController(
                         null
                     }
                 },
+                customInstructions = current.customInstructions,
             )
         return AndroidSkydiveSession(
             context = app,

@@ -199,7 +199,7 @@ impl Renderer {
         Ok(Self::fan_out(children))
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(target_os = "linux")]
     fn fan_out(children: Vec<Self>) -> Self {
         use futures_util::future::{select_all, try_join_all};
 
@@ -335,13 +335,19 @@ impl Renderer {
 
     #[cfg(windows)]
     pub async fn windows(screen: Screen, target: WinOverlayTarget) -> Result<Self> {
+        Self::windows_outputs(screen, vec![target]).await
+    }
+
+    #[cfg(windows)]
+    pub async fn windows_outputs(screen: Screen, targets: Vec<WinOverlayTarget>) -> Result<Self> {
+        anyhow::ensure!(!targets.is_empty(), "No Windows monitors to share");
         let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
             .name("overlay".into())
             .spawn(
-                move || match crate::overlay::WinOverlay::open(screen, target) {
+                move || match crate::overlay::WinOverlay::open(screen, targets) {
                     Ok(overlay) => {
                         if started.send(Ok(())).is_ok()
                             && let Err(e) = overlay.run(&runtime, requests)
@@ -358,25 +364,6 @@ impl Renderer {
             .await
             .context("Windows overlay startup timed out")???;
         Ok(renderer)
-    }
-
-    /// One topmost layered window per Windows monitor, each rendering its slice of the shared video.
-    #[cfg(windows)]
-    pub async fn windows_outputs(screen: Screen, targets: Vec<WinOverlayTarget>) -> Result<Self> {
-        anyhow::ensure!(!targets.is_empty(), "No Windows monitors to share");
-        let mut children = Vec::with_capacity(targets.len());
-        for target in targets {
-            let label = target
-                .device_name
-                .clone()
-                .unwrap_or_else(|| format!("{:?}", target.rect));
-            children.push(
-                Self::windows(screen, target)
-                    .await
-                    .with_context(|| format!("Windows overlay on {label}"))?,
-            );
-        }
-        Ok(Self::fan_out(children))
     }
 
     #[cfg(not(windows))]

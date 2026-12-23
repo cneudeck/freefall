@@ -55,6 +55,15 @@ case "$*" in
     '-c -t jpeg -q 75 -o DP-2 -s 0.5 -') exec "$CAT" screen.jpg ;;
     'mousemove -w -- '*) if test -f fail-scroll; then exit 1; fi ;;
     'click 0x80') if test -f fail-up; then exit 1; fi ;;
+    'type --key-delay 1 -- '*)
+        if test -f switch-after-type; then echo '{"address":"0x2","xwayland":false}' > active; fi ;;
+    'activewindow -j')
+        if test -f active; then exec "$CAT" active; fi
+        if test -f change-focus; then
+            if test -f queried; then echo '{"address":"0x2","xwayland":false}'; exit 0; fi
+            > queried
+        fi
+        echo '{"address":"0x1","xwayland":false}' ;;
     'monitors -j')
         if test -f monitors; then exec "$CAT" monitors; fi
         echo '[{"focused":true,"name":"DP-1","width":3440,"height":1440}]' ;;
@@ -123,6 +132,7 @@ if test -f fail-start; then exit 1; fi
 if test -f block-ready; then > blocked; else echo ready; fi
 while IFS= read -r packet; do
     echo "$packet" >> packets
+    if test -f switch-after-press; then echo '{"address":"0x2","xwayland":false}' > active; fi
     if test -f lose_ack; then exit 1; fi
     if test -f block-input; then > blocked; continue; fi
     if test -f reject; then echo failed; continue; fi

@@ -72,6 +72,17 @@ for dir in "${HERE}"/usr/lib/fallback/*; do
   [ -d "${dir}" ] || continue
   host_has_lib "$(basename "${dir}")" || LIBS="${LIBS}:${dir}"
 done
+# A bare locale such as en_IN can mean UTF-8 to libc but ISO-8859-1 to
+# xkbcommon. Qualify it only when libc confirms UTF-8 for both names.
+case "${LANG:-}" in
+  *_*.*|*@*) ;;
+  *_*)
+    if [ -z "${LC_ALL:-}${LC_CTYPE:-}" ] &&
+       [ "$(locale charmap 2>/dev/null)" = UTF-8 ] &&
+       [ "$(LC_CTYPE="${LANG}.UTF-8" locale charmap 2>/dev/null)" = UTF-8 ]; then
+      export LC_CTYPE="${LANG}.UTF-8"
+    fi ;;
+esac
 export PATH="${HERE}/usr/bin:${PATH}"
 export LD_LIBRARY_PATH="${LIBS}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 # Launched without arguments (e.g. from a file manager), open the control bar.
