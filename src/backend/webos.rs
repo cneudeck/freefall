@@ -1647,6 +1647,10 @@ impl Webos {
         }
     }
 
+    pub(super) fn has_holds(&self) -> bool {
+        self.drag.is_some() || self.drag_button_down
+    }
+
     /// Synchronously clear pending drag state and immediately queue `down:0` if the pointer
     /// button was pressed on the TV.
     pub fn cancel_drag(&mut self) {

@@ -16,8 +16,9 @@ use crate::{
     actions::Actions,
     audio_devices::{normalize_device_name, validate_device_name},
     config::{
-        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, PlannerConfig, ReviewChange,
-        default_config_dir, parse_rtc_http_proxy, resolve_load_path_in, resolve_save_path_in,
+        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, PlannerConfig, PlannerMode,
+        PlannerTools, ReviewChange, default_config_dir, parse_rtc_http_proxy, resolve_load_path_in,
+        resolve_save_path_in,
     },
 };
 
@@ -506,6 +507,18 @@ pub struct Options {
     /// Disable the planner, overriding config.toml.
     #[arg(long, help_heading = "Advanced planning")]
     no_planner: bool,
+    /// With --planner, wait after each directive (step, default) or work through a queue (continuous).
+    #[arg(long, value_enum, help_heading = "Advanced planning")]
+    planner_mode: Option<PlannerMode>,
+    /// Parent tools. Full runs the local Codex agent with live search and unrestricted shell access without approval.
+    #[arg(long, value_enum, help_heading = "Advanced planning")]
+    planner_tools: Option<PlannerTools>,
+    /// Use local Codex and live search to print a pre-session brief for --prompt, then exit without connecting.
+    #[arg(long, help_heading = "Advanced planning", conflicts_with_all = ["bar", "ui", "interactive", "demo", "login", "probe", "print_context", "install_gnome_extension"])]
+    pub planner_prepare: bool,
+    /// Reference material for the live planner only. Use --context for information shared with Skydive.
+    #[arg(long, help_heading = "Advanced planning", value_name = "TEXT")]
+    planner_brief: Option<String>,
     /// Vision model for the planner (default: gpt-6.3-astra).
     #[arg(long, help_heading = "Advanced planning", value_name = "MODEL")]
     planner_model: Option<String>,
@@ -555,6 +568,12 @@ impl Options {
     pub fn planner_config(&self) -> PlannerConfig {
         let mut config = self.loaded_config.planner.clone().unwrap_or_default();
         config.enabled = self.planner_enabled();
+        if let Some(mode) = self.planner_mode {
+            config.mode = mode;
+        }
+        if let Some(tools) = self.planner_tools {
+            config.tools = tools;
+        }
         if let Some(model) = &self.planner_model {
             config.model.clone_from(model);
         }
@@ -576,6 +595,9 @@ impl Options {
         }
         if let Some(instructions) = &self.planner_instructions {
             config.instructions.clone_from(instructions);
+        }
+        if let Some(brief) = &self.planner_brief {
+            config.brief.clone_from(brief);
         }
         config
     }
@@ -949,6 +971,9 @@ impl Options {
             (self.context.is_some(), "--context"),
             (self.planner, "--planner"),
             (self.no_planner, "--no-planner"),
+            (self.planner_mode.is_some(), "--planner-mode"),
+            (self.planner_tools.is_some(), "--planner-tools"),
+            (self.planner_brief.is_some(), "--planner-brief"),
             (self.planner_model.is_some(), "--planner-model"),
             (
                 self.planner_reasoning_effort.is_some(),
@@ -1060,6 +1085,13 @@ impl Options {
             return Ok(());
         }
         self.planner_config().validate()?;
+        if self.planner_prepare {
+            ensure!(
+                self.prompt.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                "--planner-prepare requires a goal via --prompt"
+            );
+            return Ok(());
+        }
         ensure!(
             !self.planner || self.planner_enabled(),
             "--planner needs a typed goal via --prompt, --bar, --interactive or --ui"
@@ -1668,6 +1700,96 @@ mod tests {
     }
 
     #[test]
+    fn planner_preparation_requires_an_explicit_goal_and_excludes_live_modes() -> Result<()> {
+        for args in [
+            vec!["freefall", "--planner-prepare"],
+            vec!["freefall", "--planner-prepare", "--prompt", "   "],
+        ] {
+            assert!(
+                Options::parse_from(args)
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--prompt")
+            );
+        }
+        let args = [
+            "freefall",
+            "--planner-prepare",
+            "--prompt",
+            "Plan an opening",
+        ];
+        let options = Options::try_parse_from(args)?;
+        options.validate()?;
+        assert_eq!(options.prompt(), "Plan an opening");
+        assert_eq!(options.planner_config().tools, PlannerTools::Limited);
+        assert!(!options.planner_enabled());
+        for flag in [
+            "--bar",
+            "--ui",
+            "--interactive",
+            "--demo",
+            "--print-context",
+        ] {
+            assert!(Options::try_parse_from(args.into_iter().chain([flag])).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn planner_mode_requires_an_enabled_planner_and_respects_cli_precedence() -> Result<()> {
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--ui",
+            "--planner-mode",
+            "continuous",
+            "--planner-tools",
+            "full",
+        ]);
+        assert!(!opts.planner_enabled());
+        assert_eq!(opts.planner_config().mode, PlannerMode::Continuous);
+        assert!(opts.cli_config_override_flags().contains(&"--planner-mode"));
+        assert!(
+            opts.cli_config_override_flags()
+                .contains(&"--planner-tools")
+        );
+        let file = Path::new("config.toml");
+        let old = ConfigFile::parse_str("[planner]\nenabled = true", file)?;
+        assert_eq!(old.planner.as_ref().unwrap().mode, PlannerMode::Step);
+        assert_eq!(old.planner.as_ref().unwrap().tools, PlannerTools::Limited);
+        opts.apply_config(&old);
+        assert!(opts.planner_enabled());
+        assert_eq!(opts.planner_config().mode, PlannerMode::Continuous);
+        assert_eq!(opts.planner_config().tools, PlannerTools::Full);
+        let saved = ConfigFile::parse_str(
+            "[planner]\nenabled = true\nmode = 'continuous'\ntools = 'full'\nbrief = 'Saved plan'",
+            file,
+        )?;
+        opts.apply_config(&saved);
+        assert_eq!(opts.planner_config().brief, "Saved plan");
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--ui",
+            "--planner-mode",
+            "step",
+            "--planner-tools",
+            "limited",
+            "--planner-brief",
+            "Other plan",
+        ]);
+        opts.apply_config(&saved);
+        assert_eq!(opts.planner_config().mode, PlannerMode::Step);
+        assert_eq!(opts.planner_config().tools, PlannerTools::Limited);
+        assert_eq!(opts.planner_config().brief, "Other plan");
+        assert!(
+            opts.cli_config_override_flags()
+                .contains(&"--planner-brief")
+        );
+        assert!(ConfigFile::parse_str("[planner]\nmode = 'invalid'", file).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn planner_timing_edits_preserve_other_settings_and_do_not_save_cli_overrides() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut opts = Options::parse_from([
@@ -1680,15 +1802,19 @@ mod tests {
             "false",
             "--planner-meta-prompt",
             "One time",
+            "--planner-brief",
+            "One session",
         ]);
         opts.load_session_config_in(Some(dir.path()))?;
         let active = opts.planner_config();
         assert_eq!(active.interval_seconds, 10);
         assert!(!active.review_on_report);
+        assert_eq!(active.brief, "One session");
         let path = opts.save_config_path()?;
         opts.save_review_change(ReviewChange::IntervalSeconds(42))?;
         let mut saved = ConfigFile::load_from_path(&path)?;
         let planner = saved.planner.as_ref().unwrap();
+        assert!(planner.brief.is_empty());
         assert!(!planner.enabled && planner.instructions.is_empty() && planner.review_on_report);
         assert_eq!(planner.interval_seconds, 42);
         saved.context = Some("Changed in another editor".into());

@@ -32,9 +32,9 @@ use crate::{
     },
     brand,
     config::{
-        ConfigFile, PLANNER_INTERVAL, PlannerConfig, REASONING_EFFORTS, ReviewChange,
-        WakeWordSetting, WakeWordTable, default_state_dir, display_path, format_argv, parse_argv,
-        resolve_load_path,
+        ConfigFile, PLANNER_INTERVAL, PlannerConfig, PlannerMode, PlannerTools, REASONING_EFFORTS,
+        ReviewChange, WakeWordSetting, WakeWordTable, default_state_dir, display_path, format_argv,
+        parse_argv, resolve_load_path,
     },
     demo,
     ink::Tone,
@@ -11598,6 +11598,8 @@ mod tests {
             "one-time notes",
             "--planner-service-tier",
             "fast",
+            "--planner-brief",
+            "one-time strategy",
         ]);
         opts.load_session_config_in(Some(dir.path()))?;
         let mut state = BarState::new(opts);
@@ -11606,6 +11608,7 @@ mod tests {
         state.settings.planner.interval_seconds = 8;
         state.settings.planner.review_on_report = false;
         state.settings.planner.instructions = "Watch the clock".into();
+        state.settings.planner.brief = "Prioritize critical items".into();
         let saved = state.settings.save_now().expect("valid planner settings");
         state.apply_saved_config(&saved);
         let session = state.session_options(Some("Start".into())).planner_config();
@@ -11615,6 +11618,7 @@ mod tests {
         assert_eq!(session.instructions, "one-time notes");
         assert_eq!(session.service_tier, "fast");
         assert!(saved.planner.as_ref().unwrap().service_tier.is_empty());
+        assert_eq!(session.brief, "one-time strategy");
 
         let mut next = Options::parse_from(["freefall", "--bar"]);
         next.load_session_config_in(Some(dir.path()))?;

@@ -723,6 +723,10 @@ impl Ios {
         self.drag = None;
     }
 
+    pub(super) fn has_holds(&self) -> bool {
+        self.drag.is_some()
+    }
+
     async fn create_session(&mut self) -> Result<String> {
         let resp = self
             .http

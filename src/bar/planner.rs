@@ -69,10 +69,16 @@ impl BarApp {
                     .clicked();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let latest = status.activity.as_ref().and_then(|activity| {
-                        activity.message.as_ref().or(activity.directive.as_ref())
+                        activity
+                            .message
+                            .as_ref()
+                            .or(activity.queue.as_ref())
+                            .or(activity.directive.as_ref())
                     });
                     let summary = latest.map_or(&status.text, |message| &message.text);
-                    let text = RichText::new(summary).size(12.5).color(p.text);
+                    let text = RichText::new(summary.lines().next().unwrap_or_default())
+                        .size(12.5)
+                        .color(p.text);
                     if status.awaiting_reply {
                         ui.add(egui::Label::new(text).wrap());
                     } else {
@@ -111,6 +117,33 @@ impl BarApp {
                     .color(p.muted),
             );
         });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Planner mode").size(12.0).color(p.muted));
+            *save_immediate |= ui
+                .selectable_value(&mut planner.mode, PlannerMode::Step, "Step")
+                .on_hover_text("Wait for a new directive after completing each objective.")
+                .changed();
+            *save_immediate |= ui
+                .selectable_value(&mut planner.mode, PlannerMode::Continuous, "Continuous")
+                .on_hover_text(
+                    "The parent manages strategy. Skydive handles short-term orders and timing.",
+                )
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Parent tools").size(12.0).color(p.muted));
+            *save_immediate |= ui
+                .selectable_value(&mut planner.tools, PlannerTools::Limited, "Limited")
+                .on_hover_text("Review shared frames and direct Skydive.")
+                .changed();
+            *save_immediate |= ui
+                .selectable_value(&mut planner.tools, PlannerTools::Full, "Full access")
+                .on_hover_text("Use local Codex with live search, configured tools and unrestricted commands without approval.")
+                .changed();
+        });
+        if planner.tools == PlannerTools::Full {
+            ui.label(RichText::new("Local Codex can search the web, change files and run commands without asking. Use only with trusted tasks.").size(12.0).color(p.amber));
+        }
         *save_immediate |= ui
             .checkbox(
                 &mut planner.use_audio_settings,
@@ -163,6 +196,20 @@ impl BarApp {
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
                     .hint_text("Priorities, milestones or lessons from earlier attempts…"),
+            )
+            .changed();
+        ui.label(
+            RichText::new("Saved strategy brief for the parent only")
+                .size(12.0)
+                .color(p.muted),
+        );
+        *mark_debounced |= ui
+            .add(
+                TextEdit::multiline(&mut planner.brief)
+                    .font(FontId::proportional(12.5))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Reference material for deciding what to do next…"),
             )
             .changed();
         ui.label(
@@ -365,6 +412,9 @@ fn activity_ui(ui: &mut egui::Ui, p: &Palette, activity: &crate::session::Planne
                     directive,
                 );
             }
+            if let Some(queue) = &activity.queue {
+                dispatch("Queue", queue);
+            }
             if let Some(message) = &activity.message {
                 dispatch("Message", message);
             }
@@ -467,6 +517,16 @@ mod tests {
         click(&mut app, &ctx, "Direct Skydive");
         assert!(app.state.base_opts.planner_enabled());
         assert!(!app.state.session_options(None).mic());
+        click(&mut app, &ctx, "Continuous");
+        click(&mut app, &ctx, "Full access");
+        assert_eq!(
+            app.state.session_options(None).planner_config().tools,
+            PlannerTools::Full
+        );
+        assert_eq!(
+            app.state.session_options(None).planner_config().mode,
+            PlannerMode::Continuous
+        );
         app.state
             .apply_event(SessionEvent::State(ConnectionState::Connected));
         app.state.apply_event(SessionEvent::Planner(PlannerStatus {
@@ -488,6 +548,10 @@ mod tests {
                         text: "Read the first row".into(),
                         accepted: true,
                     }),
+                    queue: Some(crate::session::PlannerMessage {
+                        text: "1. Check priority\n2. Read status".into(),
+                        accepted: false,
+                    }),
                     message: None,
                     reports: vec![crate::session::PlannerReport {
                         directive_number: 1,
@@ -496,7 +560,11 @@ mod tests {
                 },
             )));
         let frame = draw(&mut app, &ctx, vec![]);
-        for label in ["Directive #2 · received", "Skydive · #1"] {
+        for label in [
+            "Directive #2 · received",
+            "Queue · awaiting receipt",
+            "Skydive · #1",
+        ] {
             assert!(
                 frame.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.text().contains(label)
@@ -516,8 +584,10 @@ mod tests {
                 15,
             )));
         click(&mut app, &ctx, "1 min");
-        let saved = ConfigFile::load_from_path(&path)?;
-        assert_eq!(saved.planner.unwrap().interval_seconds, 60);
+        let saved = ConfigFile::load_from_path(&path)?.planner.unwrap();
+        assert_eq!(saved.interval_seconds, 60);
+        assert_eq!(saved.mode, PlannerMode::Continuous);
+        assert_eq!(saved.tools, PlannerTools::Full);
         while actions.try_recv().is_ok() {}
         click(&mut app, &ctx, "Pause");
         assert!(

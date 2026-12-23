@@ -33,6 +33,7 @@ use crate::{
 
 mod planner;
 use planner::Planner;
+pub use planner::prepare_planner;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -315,6 +316,8 @@ pub struct PlannerActivity {
     pub latest_update: Option<String>,
     pub directive_number: u64,
     pub directive: Option<PlannerMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<PlannerMessage>,
     pub message: Option<PlannerMessage>,
     pub reports: Vec<PlannerReport>,
 }
@@ -615,6 +618,22 @@ fn marker_text(value: &str) -> String {
         |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
         " ",
     )
+}
+
+fn planner_reply_text(cmd: &Value) -> Option<&str> {
+    if !ink::is_reply(cmd) {
+        return None;
+    }
+    let text = cmd["text"].as_str()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("@label ")
+        || text.contains('\0')
+        || text.len() > 65536
+    {
+        return None;
+    }
+    Some(text)
 }
 
 pub(crate) fn clear_speech(transport: Transport) {
@@ -1307,20 +1326,24 @@ impl Session<'_> {
         if changes.borrow().paused {
             changes.mark_changed();
         }
+        let mut polling_since = None;
         loop {
             let command = tokio::select! {
                 biased;
                 Ok(()) = changes.changed() => {
+                    polling_since = None;
                     self.apply_action_change(backend, &mut changes).await?;
                     continue;
                 }
                 _ = self.local_input() => {
+                    polling_since = None;
                     backend.release_inputs().await?;
                     continue;
                 }
                 Some(()) = futures_util::future::OptionFuture::from(
                     self.planner.as_ref().map(|planner| planner.release.notified())
                 ) => {
+                    polling_since = None;
                     backend.release_inputs().await?;
                     continue;
                 }
@@ -1401,6 +1424,7 @@ impl Session<'_> {
                         if !executed.insert(id.to_owned()) {
                             continue;
                         }
+                        let arrived = received;
                         let (superseded, (started, received)) = streaming
                             .remove(id)
                             .map_or((false, (actions, received)), |(start, _, first)| {
@@ -1415,7 +1439,9 @@ impl Session<'_> {
                         }
                         stop |= matches!(kind, "computer.stop" | "computer.hangup");
                         let reply = ink::is_reply(cmd);
-                        let speech = if ink::is_drawing(kind) {
+                        let planner_reply =
+                            self.planner.is_some() && planner_reply_text(cmd).is_some();
+                        let speech = if ink::is_drawing(kind) && !planner_reply {
                             Some(self.speech.lock().await)
                         } else {
                             None
@@ -1447,6 +1473,18 @@ impl Session<'_> {
                         } else {
                             Err(anyhow!("Skipped across a local pause"))
                         };
+                        // Independent polls can arrive faster than their requested sleep.
+                        // Count overlapping time only within a run of sleep-only batches.
+                        let already_waited = if kind == "computer.sleep"
+                            && updates.len() == 1
+                            && !backend.has_holds()
+                        {
+                            let start = *polling_since.get_or_insert_with(Instant::now);
+                            arrived.max(start).elapsed()
+                        } else {
+                            polling_since = None;
+                            Duration::ZERO
+                        };
                         let result = if (held || superseded)
                             && !always_allowed
                             && !matches!(kind, "computer.wait" | "computer.sleep")
@@ -1466,7 +1504,7 @@ impl Session<'_> {
                                 if interactive_confirm {
                                     self.confirm_command(backend, id, (seq, idx), cmd).await
                                 } else {
-                                    backend.execute_command(cmd).await
+                                    backend.execute_command(cmd, Duration::ZERO).await
                                 }
                             } else {
                                 authorized.map(|_| false)
@@ -1490,7 +1528,9 @@ impl Session<'_> {
                             }
                             res
                         } else if authorized.is_ok() || always_allowed {
-                            if self.takeover.is_some()
+                            if planner_reply {
+                                Ok(false)
+                            } else if self.takeover.is_some()
                                 && matches!(kind, "computer.wait" | "computer.sleep")
                             {
                                 tokio::select! {
@@ -1498,12 +1538,14 @@ impl Session<'_> {
                                         backend.release_inputs().await?;
                                         Err(LocalInput.into())
                                     }
-                                    result = backend.execute_command(cmd) => result,
+                                    result = backend.execute_command(cmd, already_waited) => result,
                                 }
                             } else {
                                 let received = approved.map_or(received, |at| at.max(received));
                                 let permit = Permit::new(self.takeover.as_ref(), received);
-                                backend.execute_with_permit(cmd, permit).await
+                                backend
+                                    .execute_with_permit(cmd, permit, already_waited)
+                                    .await
                             }
                         } else {
                             authorized.map(|_| false)

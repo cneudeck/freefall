@@ -122,6 +122,7 @@ async function checkLocalSession({reconnected = false, reject = false} = {}) {
         kind:'planner_activity', activity:{
           goal:'Sort the queue', latest_update:'High priority first', directive_number:2,
           directive:{text:'Read the top row', accepted:true},
+          queue:{text:'1. Check <em>priority</em>\n2. Read status', accepted:true},
           message:{text:'Use the left pane', accepted:false},
           reports:[{directive_number:1, text:'<b>Two queues</b>'}]
         }
@@ -130,9 +131,19 @@ async function checkLocalSession({reconnected = false, reject = false} = {}) {
       expand.click();
       check(!details.hidden && expand.getAttribute('aria-expanded') === 'true', 'Planner did not open');
       check(activity.textContent.includes('Directive #2 · received') && activity.textContent.includes('Message · awaiting receipt')
+        && activity.textContent.includes('Queue · received') && activity.textContent.includes('<em>priority</em>') && !activity.querySelector('em')
         && activity.textContent.includes('Skydive · #1') && activity.textContent.includes('High priority first')
         && activity.textContent.includes('<b>Two queues</b>') && !activity.querySelector('b'), 'Incorrect planner exchange');
       expand.click();
+      s.ws.dispatchEvent(new MessageEvent('message', {data:JSON.stringify({
+        kind:'planner_activity', activity:{
+          goal:'Sort the queue', directive_number:2, reports:[],
+          directive:{text:'Read the top row', accepted:true},
+          queue:{text:'1. Read status\n2. Sort', accepted:false}
+        }
+      })}));
+      check(el('plannerText').textContent === '1. Read status' && activity.textContent.includes('2. Sort'),
+        'Collapsed planner should show the first priority and keep the rest in details');
       check(el('plannerToggle').getClientRects().length > 0, 'Collapsed pane hid pause');
       el('plannerToggle').click();
       await until(() => el('plannerToggle').textContent === 'Resume', 'local planner pause');

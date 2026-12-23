@@ -10,17 +10,21 @@ use tokio::{
 
 use super::{Packet, PlannerStatus, Session, SessionEvent, marker_text};
 use crate::{
-    config::{PLANNER_INTERVAL, PlannerConfig, ReviewChange},
+    config::{PLANNER_INTERVAL, PlannerConfig, PlannerMode, PlannerTools, ReviewChange},
     options::Options,
     protocol,
 };
 
 mod codex;
 mod task;
-use codex::{Call, Codex, Tool};
+pub use codex::agent::prepare_planner;
+use codex::{Call, Codex, Tool, agent::Agent};
 use task::{Dispatch, Task};
 
 const HOLD: &str = "[Planner] Hold. Stop work, release held inputs and wait for a new directive.";
+const MAX_CONTINUOUS_REVIEW_FAILURES: u32 = 3;
+const QUIET_GRACE: Duration = Duration::from_secs(2);
+const QUIET_TICK: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct State {
@@ -48,7 +52,22 @@ impl State {
         {
             seconds = seconds.min(*PLANNER_INTERVAL.start());
         }
-        last + Duration::from_secs(seconds)
+        let next = last + Duration::from_secs(seconds);
+        // Work that dries up after the last look needs new orders before the next scheduled review.
+        match self.quiet_from() {
+            Some(quiet) if quiet > last => {
+                let earliest = last + Duration::from_secs(*PLANNER_INTERVAL.start());
+                next.min((quiet + QUIET_GRACE).max(earliest))
+            }
+            _ => next,
+        }
+    }
+
+    fn quiet_from(&self) -> Option<Instant> {
+        if self.config.mode == PlannerMode::Step || !self.config.review_on_report {
+            return None;
+        }
+        self.task.as_ref()?.progress.quiet_from()
     }
 
     fn review_summary(&self) -> String {
@@ -160,6 +179,17 @@ impl Planner {
             return question.clone();
         }
         match &task.directive {
+            Some(d) if let Some(queue) = &task.queue => {
+                let receipt = if queue.accepted {
+                    "received"
+                } else {
+                    "awaiting receipt"
+                };
+                format!(
+                    "Standing orders — {} · Queue ({receipt}) — {}",
+                    d.text, queue.text
+                )
+            }
             Some(d) if d.accepted => format!("Active directive — {}", d.text),
             Some(d) => format!("Waiting for Skydive to accept — {}", d.text),
             None => "Planning. Skydive is on hold.".into(),
@@ -274,19 +304,48 @@ impl Planner {
                 "{} · {} Use /planner interval 30, /planner reports on|off, /planner status, pause or resume.",
                 state.config.model, state.review_summary()
             ));
+            if state.config.tools == PlannerTools::Full {
+                session.planner_log("Full access · Local Codex can search the web and run unrestricted commands without approval.");
+            }
         }
         session.planner_notice(&self.status()).await?;
         let mut last_review = None;
+        let mut agent = None;
+        let mut consecutive_failures: u32 = 0;
         loop {
             let active = self.state.lock().unwrap().active();
+            if !active {
+                agent = None;
+                consecutive_failures = 0;
+            }
             tokio::select! {
                 biased;
-                _ = self.changed.notified() => {}
-                result = self.review(session, &mut last_review), if active => {
-                    if let Err(error) = result {
-                        let held = self.revise(|s| s.paused = true);
-                        session.hold_if_needed(held).await?;
-                        session.planner_notice(&format!("Review failed ({error}). Paused. Type /planner resume to retry.")).await?;
+                _ = self.changed.notified() => {
+                    agent = None;
+                    consecutive_failures = 0;
+                }
+                result = self.review(session, &mut last_review, &mut agent), if active => {
+                    match result {
+                        Ok(()) => consecutive_failures = 0,
+                        Err(error) => {
+                            let keep_going = {
+                                let state = self.state.lock().unwrap();
+                                state.config.mode == PlannerMode::Continuous
+                                    && state.active_directive().is_some()
+                            };
+                            if keep_going && consecutive_failures + 1 < MAX_CONTINUOUS_REVIEW_FAILURES {
+                                consecutive_failures += 1;
+                                agent = None;
+                                session.planner_log(&format!(
+                                    "Review failed ({error}). Keeping current plan and retrying ({consecutive_failures}/{MAX_CONTINUOUS_REVIEW_FAILURES})."
+                                ));
+                            } else {
+                                consecutive_failures = 0;
+                                let held = self.revise(|s| s.paused = true);
+                                session.hold_if_needed(held).await?;
+                                session.planner_notice(&format!("Review failed ({error}). Paused. Type /planner resume to retry.")).await?;
+                            }
+                        }
                     }
                 }
             }
@@ -300,14 +359,25 @@ impl Planner {
             if deadline <= Instant::now() {
                 return;
             }
+            // Going quiet moves the deadline without a notification.
+            let wake = if self.state.lock().unwrap().quiet_from().is_some() {
+                deadline.min(Instant::now() + QUIET_TICK)
+            } else {
+                deadline
+            };
             tokio::select! {
-                _ = sleep_until(deadline) => {}
+                _ = sleep_until(wake) => {}
                 _ = self.reschedule.notified() => {}
             }
         }
     }
 
-    async fn review(&self, session: &Session<'_>, last_review: &mut Option<Instant>) -> Result<()> {
+    async fn review(
+        &self,
+        session: &Session<'_>,
+        last_review: &mut Option<Instant>,
+        agent: &mut Option<Agent>,
+    ) -> Result<()> {
         if let Some(last) = *last_review {
             self.wait_for_review(last).await;
         }
@@ -315,7 +385,7 @@ impl Planner {
         if session.freshness.fresh_epoch() != Some(epoch) {
             return Ok(());
         }
-        let (context, exchange, reports, config) = {
+        let (context, exchange, reports, blocking_reports, config) = {
             let mut state = self.state.lock().unwrap();
             // The interval may have been lengthened while waiting for this frame.
             if last_review.is_some_and(|last| state.review_at(last) > Instant::now()) {
@@ -325,32 +395,71 @@ impl Planner {
             let Some(task) = &state.task else {
                 return Ok(());
             };
-            let context = json!({
+            let mut context = json!({
                 "platform":session.opts.mode,
                 "session_context":session.opts.context(),
                 "session_notes":state.session_notes,
                 "elapsed_seconds":session.start.elapsed().as_secs(),
                 "task":task
             });
+            // The local agent retains its first turn. Limited reviews are stateless.
+            let brief = state.config.brief.trim();
+            if !brief.is_empty() && (state.config.tools == PlannerTools::Limited || agent.is_none())
+            {
+                context["planner_brief"] = json!(brief);
+            }
+            if state.config.mode == PlannerMode::Continuous {
+                context["input_idle_seconds"] = json!(task.progress.input_idle_seconds());
+            }
             (
                 context,
                 task.exchange.clone(),
                 task.progress.new_reports,
+                task.progress.blocking_reports,
                 state.config.clone(),
             )
         };
-        *last_review = Some(Instant::now());
-        let call = timeout(
-            Duration::from_secs(25),
-            self.model.review(&config, &context, exchange, &jpeg),
-        )
-        .await
+        let started = Instant::now();
+        *last_review = Some(started);
+        let call = match config.tools {
+            PlannerTools::Limited => {
+                timeout(
+                    Duration::from_secs(25),
+                    self.model.review(&config, &context, exchange, &jpeg),
+                )
+                .await
+            }
+            PlannerTools::Full => {
+                timeout(
+                    Duration::from_secs(90),
+                    Agent::review(agent, &config, &context, &jpeg, session.trace),
+                )
+                .await
+            }
+        }
         .context("Planner timed out")??;
         let permit = session.outgoing.reserve().await.context("Peer closed")?;
         if session.freshness.fresh_epoch() != Some(epoch) {
             return Ok(());
         }
-        let outcome = self.apply(call, reports)?;
+        let mut review = json!({
+            "type":"planner.review", "mode":config.mode, "tools":config.tools, "tool":call.tool,
+            "model":config.model,
+            "reasoning_effort":config.reasoning_effort,
+            "service_tier":config.request_service_tier(),
+            "elapsed_ms":started.elapsed().as_millis(), "memory":call.memory,
+            "text":call.text, "queue":call.queue,
+            "directive_number":context["task"]["progress"]["directive_number"],
+            "input_idle_seconds":context["input_idle_seconds"],
+        });
+        let waiting = call.tool == Tool::WaitForUpdate;
+        let outcome = self.apply(call, reports, blocking_reports)?;
+        review["sent_event_id"] = json!(outcome.event.as_ref().map(|e| &e["event_id"]));
+        review["applied"] = json!(outcome.notice.is_some() || waiting);
+        if let Some(reason) = outcome.discarded_reason {
+            review["discarded_reason"] = json!(reason);
+        }
+        session.trace.record("planner", &review);
         if outcome.release {
             self.release.notify_one();
         }
@@ -365,51 +474,25 @@ impl Planner {
         Ok(())
     }
 
-    fn apply(&self, mut call: Call, reports: u64) -> Result<Outcome> {
+    fn apply(&self, mut call: Call, reports: u64, blocking_reports: u64) -> Result<Outcome> {
         let mut state = self.state.lock().unwrap();
+        let mode = state.config.mode;
         let task = state.task.as_mut().context("No current goal")?;
         let mut out = Outcome::default();
-        if task.progress.new_reports > reports && call.tool == Tool::FinishTask {
-            // Let the parent see a late blocker before declaring success.
+        if call.tool == Tool::FinishTask && task.progress.new_reports > reports {
+            // Never declare a task finished if any late report arrived during inference.
+            out.discarded_reason = Some("late_report");
+            return Ok(out);
+        }
+        if call.tool == Tool::UpdateQueue && task.progress.blocking_reports > blocking_reports {
+            // These orders may repeat the blocked work or miss the question. Look again at once.
+            out.discarded_reason = Some("late_blocking_report");
+            state.urgent = true;
             return Ok(out);
         }
         let result = match call.tool {
-            Tool::SetDirective | Tool::MessageSkydive => {
-                let directive = call.tool == Tool::SetDirective;
-                ensure!(
-                    directive || task.directive.is_some(),
-                    "Cannot message without a directive"
-                );
-                let previous = if directive {
-                    &task.directive
-                } else {
-                    &task.last_message
-                };
-                if previous
-                    .as_ref()
-                    .is_some_and(|d| d.text == call.text && d.accepted)
-                {
-                    "Already accepted. No duplicate sent."
-                } else {
-                    let label = if directive { "Directive" } else { "Message" };
-                    let message = format!("{label}: {}", call.text);
-                    let event = protocol::text_event(&format!("[Planner] {message}"));
-                    let dispatch = Dispatch {
-                        event_id: event["event_id"].as_str().unwrap().to_owned(),
-                        text: std::mem::take(&mut call.text),
-                        accepted: false,
-                    };
-                    if directive {
-                        out.release = task.hold();
-                        task.progress.directive_number += 1;
-                        task.directive = Some(dispatch);
-                    } else {
-                        task.last_message = Some(dispatch);
-                    }
-                    out.event = Some(event);
-                    out.notice = Some(message);
-                    "Sent. Check the accepted flag and observations in the next snapshot."
-                }
+            Tool::SetDirective | Tool::SetPlan | Tool::UpdateQueue | Tool::MessageSkydive => {
+                out.dispatch(mode, task, &call)?
             }
             Tool::WaitForUpdate => {
                 ensure!(task.directive.is_some(), "Cannot wait without a directive");
@@ -430,8 +513,14 @@ impl Planner {
                 "Asked the user and suspended work. Check the latest typed update."
             }
         };
-        task.progress.new_reports -= reports;
-        task.memory = std::mem::take(&mut call.memory);
+        task.progress.new_reports = task.progress.new_reports.saturating_sub(reports);
+        task.progress.blocking_reports = task
+            .progress
+            .blocking_reports
+            .saturating_sub(blocking_reports);
+        if !call.memory.trim().is_empty() {
+            task.memory = std::mem::take(&mut call.memory);
+        }
         task.exchange = call.into_exchange(result);
         Ok(out)
     }
@@ -442,6 +531,98 @@ struct Outcome {
     event: Option<serde_json::Value>,
     notice: Option<String>,
     release: bool,
+    discarded_reason: Option<&'static str>,
+}
+
+impl Outcome {
+    fn dispatch(
+        &mut self,
+        mode: PlannerMode,
+        task: &mut Task,
+        call: &Call,
+    ) -> Result<&'static str> {
+        let accepted = |previous: &Option<Dispatch>, text: &str| {
+            previous
+                .as_ref()
+                .is_some_and(|d| d.accepted && d.text == text)
+        };
+        let queue = call
+            .queue
+            .iter()
+            .enumerate()
+            .map(|(i, item)| format!("{}. {item}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let duplicate = "Already accepted. No duplicate sent.";
+        let message = match call.tool {
+            Tool::SetDirective | Tool::SetPlan => {
+                let plan = call.tool == Tool::SetPlan;
+                ensure!(
+                    plan == (mode == PlannerMode::Continuous),
+                    "Wrong directive for planner mode"
+                );
+                if accepted(&task.directive, &call.text) && (!plan || accepted(&task.queue, &queue))
+                {
+                    self.discarded_reason = Some("duplicate");
+                    return Ok(duplicate);
+                }
+                let mut message = format!("Directive: {}", call.text);
+                if plan {
+                    message.push_str(&format!(" Queue: {queue}"));
+                }
+                message
+            }
+            Tool::UpdateQueue => {
+                ensure!(
+                    mode == PlannerMode::Continuous
+                        && task.directive.as_ref().is_some_and(|d| d.accepted),
+                    "Cannot update the queue without accepted standing orders"
+                );
+                if accepted(&task.queue, &queue) {
+                    self.discarded_reason = Some("duplicate");
+                    return Ok(duplicate);
+                }
+                format!("Queue: {queue}")
+            }
+            Tool::MessageSkydive => {
+                ensure!(
+                    task.directive.is_some(),
+                    "Cannot message without a directive"
+                );
+                if accepted(&task.last_message, &call.text) {
+                    self.discarded_reason = Some("duplicate");
+                    return Ok(duplicate);
+                }
+                format!("Message: {}", call.text)
+            }
+            _ => unreachable!(),
+        };
+        // The operator can resume from this event even if it stopped after a long wait.
+        let message = marker_text(&message);
+        let event = if call.tool == Tool::UpdateQueue {
+            let orders = &task.directive.as_ref().unwrap().text;
+            protocol::text_event(&format!("[Planner] Directive: {orders} {message}"))
+        } else {
+            protocol::text_event(&format!("[Planner] {message}"))
+        };
+        if matches!(call.tool, Tool::SetDirective | Tool::SetPlan) {
+            self.release = task.hold();
+            task.progress.directive_number += 1;
+            task.directive = Some(Dispatch::new(&event, call.text.clone()));
+        }
+        // Only the directive owns the input gate. A new queue keeps its ID stable.
+        if !queue.is_empty() {
+            task.queue = Some(Dispatch::new(&event, queue));
+            task.progress.queue_number += 1;
+            task.last_message = None;
+        }
+        if call.tool == Tool::MessageSkydive {
+            task.last_message = Some(Dispatch::new(&event, call.text.clone()));
+        }
+        self.event = Some(event);
+        self.notice = Some(message);
+        Ok("Sent. Check the accepted flag and observations in the next snapshot.")
+    }
 }
 
 impl Session<'_> {

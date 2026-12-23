@@ -335,12 +335,14 @@ impl Worker {
         kill_on_drop: bool,
     ) -> Result<Self> {
         let mut cmd = command(sibling(name)?);
-        cmd.args(args)
-            .kill_on_drop(kill_on_drop)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
+        cmd.args(args).kill_on_drop(kill_on_drop);
+        Self::from_command(cmd).with_context(|| format!("Starting {name}"))
+    }
+
+    pub fn from_command(mut cmd: Command) -> Result<Self> {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         isolate_process_group(&mut cmd);
-        let mut child = cmd.spawn().with_context(|| format!("Starting {name}"))?;
+        let mut child = cmd.spawn()?;
         let writer = child.stdin.take();
         let reader = BufReader::new(child.stdout.take().context("Missing worker output")?).lines();
         Ok(Self {

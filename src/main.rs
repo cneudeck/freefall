@@ -27,6 +27,12 @@ async fn run_async(opts: Options) -> Result<()> {
         }
         return Ok(());
     }
+    if opts.planner_prepare {
+        let trace = Trace::open(opts.trace.as_deref())?;
+        let brief = freefall::session::prepare_planner(&opts, &trace).await?;
+        println!("{brief}");
+        return Ok(());
+    }
     if opts.login {
         return auth::login_for(&opts.accounts).await;
     }

@@ -5,13 +5,18 @@ All notable changes to Freefall are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Planner: **Continuous** mode (`--planner-mode continuous`) gives Skydive a short queue of orders and updates it without interrupting work in progress. If Skydive runs out of work, the next review comes early.
+- Planner: `--planner-prepare` researches a goal with the local Codex CLI and prints a brief to pass to `--planner-brief`. **Full access** (`--planner-tools full`) lets the parent use live search, the shell and configured tools during a session.
+- `scripts/planner-trace.py` shows the exchange between the parent and Skydive from a `--trace` file and summarizes activity with `--stats`.
 - Android: control an LG webOS TV from the phone. **LG TV…** on the start screen finds TVs on the network and pairs with one, and later sessions can target **This phone** or the TV. TV sessions keep running while the phone is locked and show a live preview with Back, Home and tap controls. **Settings → LG TV** turns off replies on the TV and forgets saved TVs. Shizuku is not needed.
 
 ### Changed
+- In planner sessions, Skydive's written replies go to the parent and are no longer drawn on the desktop. Diagram labels still appear.
 - Windows sessions use Skydive's Windows keyboard profile, including the Windows key and F1 to F12, instead of the macOS one.
 - Linux, iPhone, Android and LG TV sessions tell Skydive that its built-in macOS instructions do not apply and describe how to open apps, go back and type on that device.
 
 ### Fixed
+- Bursts of short `computer.sleep` commands no longer add up to long delays before the next action.
 - `--mode android` supports the Home key.
 - `--mode webos` opens the Home screen for the `spotlight` hotkey instead of failing.
 
