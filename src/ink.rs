@@ -13,8 +13,8 @@ use cosmic_text::{
 };
 use serde_json::Value;
 use tiny_skia::{
-    BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path,
-    PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
+    BlendMode, Color as SkiaColor, FillRule, FilterQuality, IntRect, LineCap, LineJoin, Paint,
+    Path, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
 };
 
 mod card;
@@ -583,15 +583,16 @@ impl Eraser {
     fn erase_region(&self, surface: &mut Pixmap, offset: Transform, anti_alias: bool) -> bool {
         // Clear can only reduce alpha. Compare the affected rows without copying the surface.
         let radius = self.width / 2.0 + 1.0;
-        let canvas =
-            Rect::from_xywh(0.0, 0.0, surface.width() as f32, surface.height() as f32).unwrap();
+        // Clip in pixel coordinates. A floating-point intersection can be an
+        // empty edge, which round_out expands to a pixel outside the pixmap.
+        let canvas = IntRect::from_xywh(0, 0, surface.width(), surface.height()).unwrap();
         let Some(area) = self
             .path
             .bounds()
             .outset(radius, radius)
             .and_then(|bounds| bounds.transform(offset))
-            .and_then(|bounds| bounds.intersect(&canvas))
             .and_then(|bounds| bounds.round_out())
+            .and_then(|bounds| bounds.intersect(&canvas))
         else {
             return false;
         };
@@ -2047,6 +2048,32 @@ mod tests {
         assert!(ink.items.is_empty() && ink.base_raster.is_none());
         ink.apply(&wipe)?;
         assert!(ink.items.is_empty() && ink.base_raster.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn eraser_touching_a_surface_edge_is_a_miss() -> Result<()> {
+        let eraser = Eraser {
+            path: Arc::new(polyline(&[(660., 390.), (1230., 390.)])?),
+            width: 450.,
+        };
+        for anti_alias in [false, true] {
+            let mut surface = Pixmap::new(149, 90).context("test surface")?;
+            surface.fill(SkiaColor::WHITE);
+            let before = surface.clone();
+            // Padded left and top bounds are 434 and 164. Translate them
+            // exactly to the right or bottom edge of the local surface.
+            for (x, y) in [(-285., -345.), (-660., -74.), (-285., -74.)] {
+                let offset = Transform::from_translate(x, y);
+                assert!(!eraser.erase_region(&mut surface, offset, anti_alias));
+                assert_eq!(surface.data(), before.data());
+            }
+            // Moving a little farther in must still clear the last column.
+            let offset = Transform::from_translate(-288., -345.);
+            assert!(eraser.erase_region(&mut surface, offset, anti_alias));
+            assert_eq!(surface.pixel(148, 45).unwrap().alpha(), 0);
+            assert_eq!(surface.pixel(0, 45).unwrap().alpha(), 255);
+        }
         Ok(())
     }
 

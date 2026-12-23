@@ -969,6 +969,7 @@ impl Options {
         let config = ConfigFile::load_from_path(&path)?;
         if self.demo {
             self.loaded_config.typewriter = config.typewriter;
+            self.loaded_config.monitors = config.monitors;
             return Ok(());
         }
         self.loaded_config_path = Some(path);
@@ -1826,6 +1827,33 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn demo_respects_monitor_selection_without_enabling_capture_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("freefall"))?;
+        let path = dir.path().join("freefall/config.toml");
+        for (saved, cli, expected) in [
+            ("focused", None, Monitors::Focused),
+            ("all", None, Monitors::All),
+            ("all", Some("focused"), Monitors::Focused),
+        ] {
+            std::fs::write(
+                &path,
+                format!("monitors = '{saved}'\nmic = true\nauto_connect = true\n"),
+            )?;
+            let mut opts = Options::parse_from(
+                ["freefall", "--mode", "linux", "--demo"]
+                    .into_iter()
+                    .chain(cli.into_iter().flat_map(|v| ["--monitors", v])),
+            );
+            opts.load_session_config_in(Some(dir.path()))?;
+            assert_eq!(opts.monitors(), expected);
+            assert!(!opts.auto_connect());
+            assert_eq!(opts.loaded_config.mic, None);
+        }
+        Ok(())
     }
 
     #[test]

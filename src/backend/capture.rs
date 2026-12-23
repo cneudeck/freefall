@@ -29,6 +29,9 @@ use crate::{
     renderer::Renderer,
 };
 
+mod hyprland;
+use hyprland::HyprlandTiles;
+
 pub type Dimensions = Arc<RwLock<(u32, u32)>>;
 type Rect = (i32, i32, u32, u32);
 
@@ -573,6 +576,7 @@ pub struct Monitor {
     portal: Option<PortalCapture>,
     #[cfg(target_os = "linux")]
     pub(crate) x11: Option<Arc<super::x11::Desktop>>,
+    hyprland_tiles: Option<Arc<Mutex<HyprlandTiles>>>,
     wayland_capture: Arc<AtomicU8>,
 }
 
@@ -599,6 +603,7 @@ impl Monitor {
             portal: None,
             #[cfg(target_os = "linux")]
             x11: None,
+            hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
     }
@@ -621,6 +626,7 @@ impl Monitor {
             portal: Some(opened.capture.clone()),
             #[cfg(target_os = "linux")]
             x11: None,
+            hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
     }
@@ -779,6 +785,7 @@ impl Monitor {
                 portal: None,
                 #[cfg(target_os = "linux")]
                 x11: None,
+                hyprland_tiles: None,
                 wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
             });
         }
@@ -836,6 +843,7 @@ impl Monitor {
             portal: None,
             #[cfg(target_os = "linux")]
             x11: None,
+            hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
     }
@@ -933,6 +941,7 @@ impl Monitor {
             portal: None,
             #[cfg(target_os = "linux")]
             x11: None,
+            hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
     }
@@ -973,30 +982,7 @@ impl Monitor {
                 screen: scale_screen(w, h)?,
                 transform: OutputTransform::Normal,
             })),
-            Monitors::All => {
-                let shown = outputs
-                    .iter()
-                    .filter(|v| {
-                        v["disabled"] != true
-                            && v["dpmsStatus"] != false
-                            && v["mirrorOf"].as_str().is_none_or(|m| m == "none")
-                    })
-                    .map(Self::hyprland_rect)
-                    .collect::<Result<Vec<_>>>()?;
-                if shown.len() < 2 {
-                    let (name, (x, y, w, h)) =
-                        shown.first().copied().unwrap_or((name, (x, y, w, h)));
-                    return Ok(Self::grim_output(GrimOutput {
-                        compositor: Compositor::Hyprland,
-                        name,
-                        offset: (x, y),
-                        dimensions: (w, h),
-                        screen: scale_screen(w, h)?,
-                        transform: OutputTransform::Normal,
-                    }));
-                }
-                Self::layout(Compositor::Hyprland, &shown, name)
-            }
+            Monitors::All => Self::hyprland_all(outputs, name),
             Monitors::Select(selector) => {
                 let active: Vec<(&str, Rect)> = outputs
                     .iter()
@@ -1152,7 +1138,7 @@ impl Monitor {
         }
     }
 
-    /// Captures the bounding box of several outputs as one screen.
+    /// Map the bounding box of several outputs to one video frame.
     fn layout(compositor: Compositor, shown: &[(&str, Rect)], focused: &str) -> Result<Self> {
         let edges = |(x, y, w, h): Rect| {
             let (x, y) = (i64::from(x), i64::from(y));
@@ -1242,8 +1228,13 @@ impl Monitor {
                 format!("{name} (x {x0}..{x1}, y {y0}..{y1}{focused})")
             })
             .collect();
+        let gaps = if self.hyprland_tiles.is_some() {
+            "Gaps and unavailable displays are black. Avoid targeting them."
+        } else {
+            "Black areas are outside every display."
+        };
         Some(format!(
-            "\nThe image shows {} displays in their physical arrangement: {}. Black areas are outside every display.",
+            "\nThe image shows {} displays in their physical arrangement: {}. {gaps}",
             displays.len(),
             displays.join("; ")
         ))
@@ -1372,6 +1363,7 @@ impl Monitor {
             portal: None,
             #[cfg(target_os = "linux")]
             x11: None,
+            hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
         }
     }
@@ -1909,6 +1901,12 @@ impl Source {
     }
 }
 
+fn grim_command() -> tokio::process::Command {
+    let mut cmd = command("grim");
+    cmd.args(["-c", "-t", "jpeg", "-q", "75"]);
+    cmd
+}
+
 async fn capture_grim(
     monitor: &Monitor,
     banner: Option<ActionBanner>,
@@ -1919,8 +1917,12 @@ async fn capture_grim(
         env_non_empty("WAYLAND_DISPLAY"),
         "Wayland display required for Linux capture"
     );
-    let mut cmd = command("grim");
-    cmd.args(["-c", "-t", "jpeg", "-q", "75"]);
+    if let Some(tiles) = &monitor.hyprland_tiles {
+        return monitor
+            .capture_hyprland_tiles(tiles, banner, stale, encoding)
+            .await;
+    }
+    let mut cmd = grim_command();
     let scale = || monitor.screen.height as f64 / monitor.dimensions.read().unwrap().1 as f64;
     if let Some(output) = &monitor.output {
         cmd.arg("-o").arg(output).arg("-s").arg(scale().to_string());
@@ -1952,7 +1954,6 @@ async fn capture_grim(
     Ok(Some(frame))
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn output_video_bounds(
     logical_rect: Rect,
     screen: Screen,
@@ -1980,7 +1981,6 @@ pub(crate) fn output_video_bounds(
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
-#[cfg(any(windows, test))]
 fn composite_multi_monitor_rgb<T>(
     screen: Screen,
     logical_rect: Rect,
@@ -2213,6 +2213,31 @@ pub(crate) fn encode_rgba(
     )
 }
 
+fn capture_dimensions(data: &[u8], format: ImageFormat) -> Result<(u32, u32)> {
+    let source =
+        image::ImageReader::with_format(std::io::Cursor::new(data), format).into_dimensions()?;
+    ensure!(
+        source.0 > 0
+            && source.1 > 0
+            && u64::from(source.0) * u64::from(source.1) <= 64 * 1024 * 1024,
+        "Invalid capture dimensions"
+    );
+    Ok(source)
+}
+
+fn decode_rgb(data: &[u8], format: ImageFormat, screen: Screen) -> Result<RgbImage> {
+    let image = image::load_from_memory_with_format(data, format)?;
+    Ok(
+        if (image.width(), image.height()) == (screen.width, screen.height) {
+            image.into_rgb8()
+        } else {
+            image
+                .resize_exact(screen.width, screen.height, FilterType::Triangle)
+                .into_rgb8()
+        },
+    )
+}
+
 pub(crate) fn convert_frame(
     data: Vec<u8>,
     format: ImageFormat,
@@ -2221,14 +2246,7 @@ pub(crate) fn convert_frame(
     banner: Option<&ActionBanner>,
     encoding: FrameEncoding,
 ) -> Result<VideoFrame> {
-    let source =
-        image::ImageReader::with_format(std::io::Cursor::new(&data), format).into_dimensions()?;
-    ensure!(
-        source.0 > 0
-            && source.1 > 0
-            && u64::from(source.0) * u64::from(source.1) <= 64 * 1024 * 1024,
-        "Invalid capture dimensions"
-    );
+    let source = capture_dimensions(&data, format)?;
     let frame = if banner.is_none()
         && format == ImageFormat::Jpeg
         && source == (screen.width, screen.height)
@@ -2236,21 +2254,7 @@ pub(crate) fn convert_frame(
     {
         VideoFrame::jpeg(data)
     } else {
-        let image = image::load_from_memory_with_format(&data, format)?;
-        let mut rgb = if source == (screen.width, screen.height) {
-            image.into_rgb8()
-        } else {
-            image
-                .resize_exact(screen.width, screen.height, FilterType::Triangle)
-                .into_rgb8()
-        };
-        if let Some(banner) = banner {
-            banner.blend_rgb(&mut rgb);
-        }
-        match encoding {
-            FrameEncoding::NativeRaw => VideoFrame::from_rgb_image(rgb)?,
-            FrameEncoding::Jpeg => VideoFrame::jpeg(encode_rgb_jpeg(&rgb, 80)?),
-        }
+        finish_rgb_frame(decode_rgb(&data, format, screen)?, banner, encoding)?
     };
     if let Some(size) = dimensions {
         *size.write().unwrap() = source;
@@ -3379,27 +3383,6 @@ mod tests {
         let by_index = Monitor::hyprland(&list, &Monitors::Select("2".into()))?;
         assert_eq!(by_index.output.as_deref(), Some("HDMI-A-1"));
         assert!(Monitor::hyprland(&list, &Monitors::Select("DP-9".into())).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn hyprland_all_skips_dpms_off_outputs() -> Result<()> {
-        let list = json!([
-            {"focused":true,"name":"DP-1","width":1920,"height":1080,"scale":1.0,"x":0,"y":0,"dpmsStatus":false},
-            {"focused":false,"name":"DP-2","width":1920,"height":1080,"scale":1.0,"x":1920,"y":0,"dpmsStatus":true},
-        ]);
-        let mon = Monitor::hyprland(&list, &Monitors::All)?;
-        assert_eq!(mon.output.as_deref(), Some("DP-2"));
-        assert!(mon.outputs.is_empty());
-
-        let three = json!([
-            {"focused":true,"name":"DP-1","width":1920,"height":1080,"scale":1.0,"x":0,"y":0,"dpmsStatus":true},
-            {"focused":false,"name":"DP-2","width":1920,"height":1080,"scale":1.0,"x":1920,"y":0,"dpmsStatus":false},
-            {"focused":false,"name":"DP-3","width":1920,"height":1080,"scale":1.0,"x":3840,"y":0,"dpmsStatus":true},
-        ]);
-        let multi = Monitor::hyprland(&three, &Monitors::All)?;
-        let names: Vec<&str> = multi.outputs.iter().map(|o| o.name.as_str()).collect();
-        assert_eq!(names, ["DP-1", "DP-3"]);
         Ok(())
     }
 }

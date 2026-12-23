@@ -4525,11 +4525,24 @@ mod tests {
                     ])
                     .to_string(),
                 )?;
-                image::RgbImage::from_pixel(2560, 720, image::Rgb([40, 120, 220]))
-                    .save("all.jpg")?;
+                image::RgbImage::from_pixel(1280, 720, image::Rgb([40, 120, 220]))
+                    .save("tile.jpg")?;
                 fs::write(
                     "grim",
-                    "#!/bin/sh\nn=0\ntest -f grim-count && read -r n < grim-count\nn=$((n + 1))\necho \"$n\" > grim-count\ncase \"$n\" in\n    1) exec \"$CAT\" all.jpg ;;\n    2) \"$SLEEP\" 1.7 && exec \"$CAT\" all.jpg ;;\n    3|4|5) exit 1 ;;\n    *) exec \"$CAT\" all.jpg ;;\nesac\n",
+                    r#"#!/bin/sh
+while test "$#" -gt 0 && test "$1" != -o; do shift; done
+test "$#" -ge 2 || exit 1
+count="grim-count-$2"
+n=0
+test -f "$count" && read -r n < "$count"
+n=$((n + 1))
+echo "$n" > "$count"
+case "$n" in
+    2) "$SLEEP" 1.7 ;;
+    3|4|5) exit 1 ;;
+esac
+exec "$CAT" tile.jpg
+"#,
                 )?;
                 fs::set_permissions("grim", fs::Permissions::from_mode(0o700))?;
 
@@ -4564,7 +4577,10 @@ mod tests {
                     tokio::try_join!(session.run(&mut backend, events), driver)
                 })
                 .await??;
-                assert!(fs::read_to_string("grim-count")?.trim().parse::<u32>()? >= 6);
+                for name in ["DP-1", "DP-2"] {
+                    let count = fs::read_to_string(format!("grim-count-{name}"))?;
+                    assert!(count.trim().parse::<u32>()? >= 6);
+                }
                 Ok(())
             },
         )
