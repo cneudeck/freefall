@@ -53,6 +53,8 @@ use crate::{
 
 mod accounts;
 mod history;
+#[cfg(target_os = "linux")]
+mod hyprland;
 mod planner;
 mod usage;
 #[cfg(any(windows, test))]
@@ -66,6 +68,7 @@ mod x11;
 
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
+const BAR_APP_ID: &str = "freefall-bar";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
 const BAR_WIDTH_COMPACT: f32 = 360.0;
 // One 32 px row plus 9 px of padding and outline above and below. Opening at the size the content needs
@@ -4215,6 +4218,8 @@ struct BarApp {
     /// The wrong size the window last had; a different one restarts the retries.
     refused_size: Vec2,
     keep_prompt_focus: bool,
+    #[cfg(target_os = "linux")]
+    hyprland_placement: Option<hyprland::PlacementHandle>,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -4278,6 +4283,8 @@ impl BarApp {
             resize_retries: 0,
             refused_size: Vec2::ZERO,
             keep_prompt_focus: false,
+            #[cfg(target_os = "linux")]
+            hyprland_placement: None,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -4357,6 +4364,10 @@ impl BarApp {
         self.flush_settings(ctx);
         self.state.history.close();
         self.state.bar_visible = false;
+        #[cfg(target_os = "linux")]
+        if let Some(placement) = &mut self.hyprland_placement {
+            placement.hide();
+        }
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.sync_tray();
     }
@@ -4372,6 +4383,10 @@ impl BarApp {
         if let Some(visible) = effect.visibility {
             if !visible {
                 self.flush_settings(ctx);
+                #[cfg(target_os = "linux")]
+                if let Some(placement) = &mut self.hyprland_placement {
+                    placement.hide();
+                }
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
             if visible {
@@ -8916,6 +8931,10 @@ impl eframe::App for BarApp {
         let p = self.palette;
         self.drain_events(&ctx);
 
+        #[cfg(target_os = "linux")]
+        if let Some(placement) = &mut self.hyprland_placement {
+            placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
+        }
         let now = Instant::now();
         self.position_tracker
             .observe(ctx.input(|i| i.viewport().outer_rect), now);
@@ -9015,6 +9034,10 @@ impl eframe::App for BarApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "linux")]
+        {
+            self.hyprland_placement = None;
+        }
         #[cfg(windows)]
         self.windows_drag.detach();
         if self.state.settings.dirty_since.is_some() {
@@ -9136,7 +9159,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let initial_position = restored_position.map(|p| BarPosition { x: p.x, y: p.y });
     let mut viewport = ViewportBuilder::default()
         .with_title("freefall")
-        .with_app_id("freefall-bar")
+        .with_app_id(BAR_APP_ID)
         .with_icon(icon)
         .with_inner_size(initial_size)
         .with_min_inner_size(initial_size)
@@ -9157,6 +9180,9 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
 
     let palette = Palette::for_theme(opts.bar_theme());
     let shutdown_tx = action_tx.clone();
+    #[cfg(target_os = "linux")]
+    let placement = (is_wayland_window_session() && current_compositor() == Compositor::Hyprland)
+        .then(|| hyprland::start(&runtime));
     let ui_result = eframe::run_native(
         "freefall",
         native_options,
@@ -9190,7 +9216,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 mark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
-            #[cfg_attr(not(windows), allow(unused_mut))]
+            #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_mut))]
             let mut app = BarApp::new(
                 opts,
                 wordmark_light,
@@ -9203,6 +9229,10 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 initial_position,
                 tray,
             );
+            #[cfg(target_os = "linux")]
+            {
+                app.hyprland_placement = placement;
+            }
             #[cfg(windows)]
             if let Some(window) = cc.winit_window() {
                 app.windows_region
