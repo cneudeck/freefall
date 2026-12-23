@@ -5370,8 +5370,14 @@ impl BarApp {
                 .on_hover_cursor(egui::CursorIcon::Grab)
                 .on_hover_text("Drag to move");
             self.start_bar_drag(&wordmark);
-            let mode_resp = ui.label(RichText::new(self.mode_badge()).size(12.0).color(p.muted));
-            let mut drag_left = mode_resp.rect.right();
+            let (status, color) = self.header_status();
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, color);
+            let mut drag_left = ui
+                .label(RichText::new(status).size(12.0).color(color))
+                .on_hover_text(self.mode_badge())
+                .rect
+                .right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let (label, tint) = if self.state.session_context_dirty() {
                     ("Context modified", p.warning_tint())
@@ -5638,7 +5644,7 @@ impl BarApp {
                 ui,
                 "Context",
                 context_tint,
-                Lead::None,
+                Lead::Pane(BarPane::Context),
                 true,
                 ButtonSpec::TAB,
             )
@@ -5678,7 +5684,7 @@ impl BarApp {
                     } else {
                         p.ghost_tint()
                     };
-                if button(ui, label, tint, Lead::None, true, ButtonSpec::TAB)
+                if button(ui, label, tint, Lead::Pane(pane), true, ButtonSpec::TAB)
                     .on_hover_text(hint)
                     .clicked()
                 {
@@ -7743,6 +7749,21 @@ impl BarApp {
         }
     }
 
+    /// The session state shown beside the wordmark, or the mode when idle.
+    fn header_status(&self) -> (&'static str, Color32) {
+        let p = &self.palette;
+        match self.state.connection {
+            ConnectionState::Connected if self.state.mic_wave_active() => ("Listening", p.ok),
+            ConnectionState::Connected => ("Connected", p.ok),
+            ConnectionState::Connecting => ("Connecting", p.amber),
+            ConnectionState::Demo => ("Preview", p.text),
+            ConnectionState::Disconnected if self.state.wake_word && self.state.wake_ready => {
+                ("Wake word on", p.ok)
+            }
+            ConnectionState::Disconnected => (self.mode_badge(), p.muted),
+        }
+    }
+
     fn target_bar_width(&self) -> f32 {
         if self.state.expanded {
             expanded_bar_width(self.state.base_opts.mode)
@@ -8038,7 +8059,9 @@ enum Lead {
         filled: bool,
     },
     Spinner,
-    Power,
+    Start,
+    Stop,
+    Pane(BarPane),
     Send,
     /// Window expand and collapse: points down when closed, up when open.
     Expand {
@@ -8085,8 +8108,16 @@ impl ButtonSpec {
         font: 12.5,
         height: 28.0,
         min_width: 0.0,
-        pad: 12.0,
+        pad: 10.0,
         radius: 14,
+    };
+    /// Wide enough for Connect, Cancel and Stop, so the button keeps its place.
+    const SESSION: Self = Self {
+        font: 13.5,
+        height: 32.0,
+        min_width: 104.0,
+        pad: 14.0,
+        radius: 16,
     };
     const SEGMENT: Self = Self {
         font: 12.0,
@@ -8158,6 +8189,8 @@ fn button_raw(
     let icon_width = match lead {
         Lead::None => 0.0,
         Lead::Eye { .. } => 13.0,
+        Lead::Start | Lead::Stop | Lead::Pane(_) => 14.0,
+        Lead::Spinner if !label.is_empty() => 13.0,
         _ => LEAD_SIZE,
     };
     let lead_width = match lead {
@@ -8209,22 +8242,25 @@ fn button_raw(
             Lead::Spinner => egui::Spinner::new()
                 .color(tint.text)
                 .paint_at(ui, egui::Rect::from_center_size(center, Vec2::splat(13.0))),
-            Lead::Power => {
-                // An open ring with a bar through the gap: the standard power symbol. The gap
-                // makes it look low, so it sits a pixel above the geometric centre.
-                let stroke = Stroke::new(1.6, tint.text);
-                let ring: Vec<Pos2> = (0..=20)
-                    .map(|i| {
-                        let angle = (-55.0 + 290.0 * i as f32 / 20.0).to_radians();
-                        center + Vec2::new(5.2 * angle.cos(), 5.2 * angle.sin() - 0.4)
-                    })
-                    .collect();
-                painter.add(egui::Shape::line(ring, stroke));
-                painter.line_segment(
-                    [center + Vec2::new(0.0, -7.2), center + Vec2::new(0.0, -1.4)],
-                    stroke,
+            Lead::Start => {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        center + Vec2::new(-3.0, -5.0),
+                        center + Vec2::new(5.5, 0.0),
+                        center + Vec2::new(-3.0, 5.0),
+                    ],
+                    tint.text,
+                    Stroke::new(1.5, tint.text),
+                ));
+            }
+            Lead::Stop => {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(center, Vec2::splat(11.0)),
+                    CornerRadius::same(3),
+                    tint.text,
                 );
             }
+            Lead::Pane(pane) => paint_pane_icon(painter, center, tint.text, pane),
             Lead::Send => {
                 let stroke = Stroke::new(1.6, tint.text);
                 painter.line_segment(
@@ -8506,6 +8542,43 @@ fn paint_wave(painter: &egui::Painter, center: Pos2, color: Color32, level: f32)
     }
 }
 
+fn paint_pane_icon(painter: &egui::Painter, center: Pos2, color: Color32, pane: BarPane) {
+    let stroke = Stroke::new(1.4, color);
+    let at = |x, y| center + Vec2::new(x, y);
+    let line = |from: Pos2, to: Pos2| {
+        painter.line_segment([from, to], stroke);
+    };
+    match pane {
+        BarPane::Context => {
+            let page = egui::Rect::from_center_size(center, Vec2::new(12.0, 14.0));
+            painter.rect_stroke(page, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            line(at(-3.0, -2.0), at(3.0, -2.0));
+            line(at(-3.0, 1.5), at(1.0, 1.5));
+        }
+        BarPane::Planner => {
+            painter.circle_stroke(at(-5.0, 4.0), 2.0, stroke);
+            painter.circle_stroke(at(5.0, -4.0), 2.0, stroke);
+            painter.add(egui::Shape::line(
+                vec![at(-5.0, 2.0), at(-5.0, 0.0), at(5.0, 0.0), at(5.0, -2.0)],
+                stroke,
+            ));
+        }
+        BarPane::Log => {
+            for y in [-4.0, 0.0, 4.0] {
+                painter.circle_filled(at(-5.5, y), 1.0, color);
+                line(at(-2.0, y), at(6.0, y));
+            }
+        }
+        BarPane::Settings => {
+            for (x, y) in [(2.0, -3.0), (-2.0, 3.0)] {
+                line(at(-7.0, y), at(x - 2.0, y));
+                line(at(x + 2.0, y), at(7.0, y));
+                painter.circle_stroke(at(x, y), 1.9, stroke);
+            }
+        }
+    }
+}
+
 fn paint_eye(painter: &egui::Painter, center: Pos2, color: Color32, visible: bool) {
     let stroke = Stroke::new(1.5, color);
     let rx = 6.2;
@@ -8671,15 +8744,20 @@ fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> e
             .on_hover_text("Sign in with ChatGPT to connect");
         }
     }
-    session_button(ui, p, state.connection)
+    session_button(ui, p, state.connection, state.expanded)
 }
 
-fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egui::Response {
+fn session_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    state: ConnectionState,
+    expanded: bool,
+) -> egui::Response {
     let (label, tint, lead, hint) = match state {
         ConnectionState::Disconnected => (
             "Connect",
             p.primary_tint(),
-            Lead::Power,
+            Lead::Start,
             "Start a Skydive session",
         ),
         ConnectionState::Connecting => (
@@ -8691,17 +8769,22 @@ fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egu
         ConnectionState::Connected => (
             "Stop",
             p.danger_tint(),
-            Lead::Power,
+            Lead::Stop,
             "Stop the session, release input and clear the overlay (Esc twice)",
         ),
         ConnectionState::Demo => (
             "Stop",
             p.danger_tint(),
-            Lead::Power,
+            Lead::Stop,
             "Stop the local overlay preview",
         ),
     };
-    round_button(ui, tint, lead, label).on_hover_text(hint)
+    let response = if expanded {
+        button(ui, label, tint, lead, true, ButtonSpec::SESSION)
+    } else {
+        round_button(ui, tint, lead, label)
+    };
+    response.on_hover_text(hint)
 }
 
 /// An icon-only circular button that keeps its spoken name for assistive technology.
@@ -13237,6 +13320,25 @@ mod tests {
         assert!(!app.step_mic_smoother(t0 + Duration::from_millis(66)));
         app.state.live_mic = Some(true);
         assert!(app.step_mic_smoother(t0 + Duration::from_millis(99)));
+    }
+
+    #[test]
+    fn expanded_session_button_keeps_its_size_in_every_state() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for state in [
+                ConnectionState::Disconnected,
+                ConnectionState::Connecting,
+                ConnectionState::Connected,
+                ConnectionState::Demo,
+            ] {
+                let size = session_button(ui, &Palette::DARK, state, true).rect.size();
+                let expected = Vec2::new(ButtonSpec::SESSION.min_width, ButtonSpec::SESSION.height);
+                assert_eq!(size, expected, "{state:?}");
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

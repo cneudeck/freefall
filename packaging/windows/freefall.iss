@@ -70,6 +70,7 @@ Source: "{#BinDir}\freefall.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\freefall-rtc.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\src\brand\inter\Inter-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 ; Launch freefall.exe with no arguments so windows_desktop_launch() detaches
