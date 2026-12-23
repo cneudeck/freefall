@@ -611,6 +611,11 @@ pub enum BarAction {
     },
     PauseActions(bool),
     SetMode(Mode),
+    SelectWebosTv(Option<String>),
+    WebosDiscover,
+    WebosPair(crate::backend::webos::DiscoveredTv),
+    WebosCancelPair,
+    WebosForgetTv(String),
     ToggleMirrorPreview,
     SetMic(bool),
     SetOverlayVisible(bool),
@@ -693,6 +698,38 @@ impl SignInUiState {
 
     pub fn is_visible(&self) -> bool {
         !matches!(self, Self::Idle)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WebosPairState {
+    #[default]
+    Idle,
+    Discovering,
+    Pairing {
+        tv_name: String,
+        remaining_secs: Option<u64>,
+    },
+}
+
+impl WebosPairState {
+    pub fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    pub fn status_text(&self) -> Option<String> {
+        match self {
+            Self::Idle => None,
+            Self::Discovering => Some("Searching for LG TVs…".into()),
+            Self::Pairing {
+                tv_name,
+                remaining_secs: None,
+            } => Some(format!("Connecting to {tv_name}…")),
+            Self::Pairing {
+                remaining_secs: Some(secs),
+                ..
+            } => Some(format!("Accept on your TV ({secs}s)")),
+        }
     }
 }
 
@@ -824,6 +861,8 @@ pub struct SettingsEditor {
     pub ios_wda_url: String,
     pub ios_mjpeg_url: String,
     pub ios_wda_bundle_id: String,
+    pub webos_url: String,
+    pub webos_toasts: bool,
     windows_action_speed: crate::config::ActionSpeed,
     pub monitors: Monitors,
     pub context: String,
@@ -898,6 +937,8 @@ impl SettingsEditor {
             ios_wda_url: cfg.ios_wda_url.clone().unwrap_or_default(),
             ios_mjpeg_url: cfg.ios_mjpeg_url.clone().unwrap_or_default(),
             ios_wda_bundle_id: cfg.ios_wda_bundle_id.clone().unwrap_or_default(),
+            webos_url: cfg.webos_url.clone().unwrap_or_default(),
+            webos_toasts: cfg.webos_toasts.unwrap_or(true),
             windows_action_speed: cfg.windows_action_speed.unwrap_or_default(),
             monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
@@ -1013,6 +1054,12 @@ impl SettingsEditor {
                 let trimmed = self.ios_wda_bundle_id.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_owned())
             };
+        let webos_url = if base.webos_url.as_deref() == Some(self.webos_url.as_str()) {
+            base.webos_url.clone()
+        } else {
+            let trimmed = self.webos_url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
             windows_show_hotkey: self.windows_show_hotkey.clone(),
@@ -1070,6 +1117,10 @@ impl SettingsEditor {
             ios_usb: self.ios_usb,
             ios_wda_bundle_id,
             ios_view: merge_setting(base.ios_view, self.ios_view, IosView::default()),
+            webos_url,
+            webos_key: base.webos_key.clone(),
+            webos_mjpeg_url: base.webos_mjpeg_url.clone(),
+            webos_toasts: merge_setting(base.webos_toasts, self.webos_toasts, true),
             windows_action_speed: merge_setting(
                 base.windows_action_speed,
                 self.windows_action_speed,
@@ -1338,15 +1389,16 @@ fn target_mode_label(mode: Mode) -> &'static str {
         Mode::Linux => "Linux",
         Mode::Windows => "Windows",
         Mode::Ios => "iPhone",
+        Mode::Webos => "webOS TV",
         Mode::Android => "Android",
         Mode::Sandbox => "Sandbox",
     }
 }
 
 fn host_desktop_mode_for(mode: Mode) -> Option<Mode> {
-    if cfg!(target_os = "linux") && matches!(mode, Mode::Linux | Mode::Ios) {
+    if cfg!(target_os = "linux") && matches!(mode, Mode::Linux | Mode::Ios | Mode::Webos) {
         Some(Mode::Linux)
-    } else if cfg!(windows) && matches!(mode, Mode::Windows | Mode::Ios) {
+    } else if cfg!(windows) && matches!(mode, Mode::Windows | Mode::Ios | Mode::Webos) {
         Some(Mode::Windows)
     } else {
         None
@@ -1428,6 +1480,12 @@ enum BarEvent {
         active: bool,
         starting: bool,
     },
+    WebosPairState(WebosPairState),
+    WebosDiscovered(Vec<crate::backend::webos::DiscoveredTv>),
+    WebosPaired(crate::backend::webos::PairedTv),
+    WebosPairedList(Vec<crate::backend::webos::PairedTv>),
+    WebosPairFailed(String),
+    WebosPairCancelled,
     /// Normalized standby microphone level (`0.0..=1.0`) from the wake-word listener.
     WakeMicLevel(f32),
     DiagnosticsReport(Box<ProbeReport>),
@@ -1512,6 +1570,10 @@ pub struct BarState {
     pub live_overlay: Option<bool>,
     pub mirror_preview: bool,
     pub mirror_preview_starting: bool,
+    pub webos_paired_tvs: Vec<crate::backend::webos::PairedTv>,
+    pub webos_discovered_tvs: Vec<crate::backend::webos::DiscoveredTv>,
+    pub webos_pair_state: WebosPairState,
+    pub selected_webos_tv_id: Option<String>,
     pub hyprland_bindings: bool,
     pub monitors: Monitors,
     #[cfg(target_os = "linux")]
@@ -1558,16 +1620,30 @@ impl BarState {
         let close_to_tray = opts.close_to_tray();
         let layer_shell_available = typewriter_supported_for(opts.mode, compositor);
         let settings = SettingsEditor::from_options(&opts);
+        let webos_paired_tvs = if cfg!(test) {
+            Vec::new()
+        } else {
+            crate::backend::webos::load_paired_tvs()
+        };
+        let selected_webos_tv_id = if opts.mode == Mode::Webos {
+            opts.webos_tv_id
+                .clone()
+                .or_else(|| webos_paired_tvs.first().map(|tv| tv.id.clone()))
+        } else {
+            None
+        };
         let status_line = if wake_word {
             "Starting wake-word listener…".into()
         } else {
             String::new()
         };
+        let mut base_opts = opts;
+        base_opts.webos_tv_id = selected_webos_tv_id.clone();
         Self {
             compositor,
             layer_shell_available,
             host_desktop_mode,
-            base_opts: opts,
+            base_opts,
             connection: ConnectionState::Disconnected,
             auth_status: AuthStatus::Unknown,
             account_editor: accounts::Editor::default(),
@@ -1589,6 +1665,10 @@ impl BarState {
             live_overlay: None,
             mirror_preview: false,
             mirror_preview_starting: false,
+            webos_paired_tvs,
+            webos_discovered_tvs: Vec::new(),
+            webos_pair_state: WebosPairState::Idle,
+            selected_webos_tv_id,
             hyprland_bindings,
             monitors,
             #[cfg(target_os = "linux")]
@@ -1621,7 +1701,7 @@ impl BarState {
     /// Target modes selectable from the bar's target dropdown (empty in sandbox/android bars).
     pub fn available_target_modes(&self) -> Vec<Mode> {
         match self.host_desktop_mode {
-            Some(desktop) => vec![desktop, Mode::Ios],
+            Some(desktop) => vec![desktop, Mode::Ios, Mode::Webos],
             None => Vec::new(),
         }
     }
@@ -1635,6 +1715,14 @@ impl BarState {
             return None;
         }
         self.base_opts.mode = next;
+        if next != Mode::Webos {
+            self.selected_webos_tv_id = None;
+            self.base_opts.webos_tv_id = None;
+        } else if self.selected_webos_tv_id.is_none() {
+            let first = self.webos_paired_tvs.first().map(|tv| tv.id.clone());
+            self.selected_webos_tv_id = first.clone();
+            self.base_opts.webos_tv_id = first;
+        }
         self.compositor = detected_compositor(next);
         self.layer_shell_available = typewriter_supported_for(next, self.compositor);
         self.overlay = self.base_opts.overlay() && next != Mode::Android;
@@ -1642,6 +1730,43 @@ impl BarState {
         self.mirror_preview_starting = false;
         self.live_overlay = None;
         Some(BarAction::SetMode(next))
+    }
+
+    /// Select a specific paired LG webOS TV from the target dropdown while disconnected.
+    pub fn select_webos_tv(&mut self, tv_id: String) -> Option<BarAction> {
+        if self.is_active() {
+            return None;
+        }
+        if self.base_opts.mode == Mode::Webos
+            && self.selected_webos_tv_id.as_deref() == Some(tv_id.as_str())
+        {
+            return None;
+        }
+        self.base_opts.mode = Mode::Webos;
+        self.selected_webos_tv_id = Some(tv_id.clone());
+        self.base_opts.webos_tv_id = Some(tv_id.clone());
+        self.compositor = detected_compositor(Mode::Webos);
+        self.layer_shell_available = typewriter_supported_for(Mode::Webos, self.compositor);
+        self.overlay = self.base_opts.overlay();
+        self.mirror_preview = false;
+        self.mirror_preview_starting = false;
+        self.live_overlay = None;
+        Some(BarAction::SelectWebosTv(Some(tv_id)))
+    }
+
+    pub fn selected_webos_tv(&self) -> Option<&crate::backend::webos::PairedTv> {
+        let id = self.selected_webos_tv_id.as_deref()?;
+        self.webos_paired_tvs.iter().find(|tv| tv.id == id)
+    }
+
+    pub fn selected_target_label(&self) -> String {
+        if self.base_opts.mode == Mode::Webos {
+            if let Some(tv) = self.selected_webos_tv() {
+                return tv.name.clone();
+            }
+            return "LG TV…".into();
+        }
+        target_mode_label(self.base_opts.mode).to_owned()
     }
 
     /// Whether the current mode supports opening the floating live-view mirror overlay
@@ -2762,6 +2887,77 @@ impl BarState {
                     self.live_overlay = None;
                 }
             }
+            BarEvent::WebosPairState(pair_state) => {
+                if let Some(text) = pair_state.status_text() {
+                    self.status_line = text;
+                    self.status_tone = Tone::Info;
+                }
+                self.webos_pair_state = pair_state;
+            }
+            BarEvent::WebosDiscovered(tvs) => {
+                self.webos_pair_state = WebosPairState::Idle;
+                let msg = if tvs.is_empty() {
+                    self.base_opts.mode = Mode::Webos;
+                    self.compositor = detected_compositor(Mode::Webos);
+                    self.layer_shell_available =
+                        typewriter_supported_for(Mode::Webos, self.compositor);
+                    self.overlay = self.base_opts.overlay();
+                    "No LG TV found — enter its address in Settings".to_owned()
+                } else {
+                    format!("Found {} LG TVs — pick one in the target menu", tvs.len())
+                };
+                self.webos_discovered_tvs = tvs;
+                self.status_line = msg.clone();
+                self.status_tone = Tone::Warning;
+                self.push_log(LogKind::Status, msg);
+            }
+            BarEvent::WebosPaired(tv) => {
+                self.webos_pair_state = WebosPairState::Idle;
+                self.webos_discovered_tvs
+                    .retain(|d| d.id != tv.id && d.address != tv.address);
+                if let Some(existing) = self
+                    .webos_paired_tvs
+                    .iter_mut()
+                    .find(|e| e.id == tv.id || e.address == tv.address || e.url == tv.url)
+                {
+                    *existing = tv.clone();
+                } else {
+                    self.webos_paired_tvs.push(tv.clone());
+                }
+                self.base_opts.mode = Mode::Webos;
+                self.selected_webos_tv_id = Some(tv.id.clone());
+                self.base_opts.webos_tv_id = Some(tv.id.clone());
+                self.compositor = detected_compositor(Mode::Webos);
+                self.layer_shell_available = typewriter_supported_for(Mode::Webos, self.compositor);
+                self.overlay = self.base_opts.overlay();
+                let msg = format!("Paired with {}", tv.name);
+                self.status_line = msg.clone();
+                self.status_tone = Tone::Info;
+                self.push_log(LogKind::Status, msg);
+            }
+            BarEvent::WebosPairedList(tvs) => {
+                self.webos_paired_tvs = tvs;
+                if let Some(sel) = &self.selected_webos_tv_id
+                    && !self.webos_paired_tvs.iter().any(|tv| &tv.id == sel)
+                {
+                    let next = self.webos_paired_tvs.first().map(|tv| tv.id.clone());
+                    self.selected_webos_tv_id = next.clone();
+                    self.base_opts.webos_tv_id = next;
+                }
+            }
+            BarEvent::WebosPairFailed(err) => {
+                self.webos_pair_state = WebosPairState::Idle;
+                self.status_line = err.clone();
+                self.status_tone = Tone::Error;
+                self.push_log(LogKind::Error, err);
+            }
+            BarEvent::WebosPairCancelled => {
+                self.webos_pair_state = WebosPairState::Idle;
+                let msg = "TV pairing canceled".to_owned();
+                self.status_line = msg.clone();
+                self.status_tone = Tone::Info;
+                self.push_log(LogKind::Status, msg);
+            }
             BarEvent::WakeMicLevel(level) => {
                 if !self.is_active() {
                     self.mic_level = if self.wake_word && self.wake_ready {
@@ -3525,6 +3721,44 @@ fn spawn_auth_probe(
     })
 }
 
+async fn run_webos_pair_task(
+    target: crate::backend::webos::DiscoveredTv,
+    cancel: CancellationToken,
+    events: mpsc::UnboundedSender<BarEvent>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
+) {
+    let tv_name = target.name.clone();
+    let tx_prog = events.clone();
+    let wake_prog = repaint.clone();
+    let state_dir = crate::config::default_state_dir();
+    match crate::backend::webos::pair_tv(target, state_dir, cancel.clone(), move |progress| {
+        let state = match progress {
+            crate::backend::webos::PairProgress::Connecting => WebosPairState::Pairing {
+                tv_name: tv_name.clone(),
+                remaining_secs: None,
+            },
+            crate::backend::webos::PairProgress::WaitingForAccept { remaining_secs } => {
+                WebosPairState::Pairing {
+                    tv_name: tv_name.clone(),
+                    remaining_secs: Some(remaining_secs),
+                }
+            }
+            crate::backend::webos::PairProgress::Paired(_) => WebosPairState::Idle,
+        };
+        emit(&tx_prog, &wake_prog, BarEvent::WebosPairState(state));
+    })
+    .await
+    {
+        Ok(paired) => emit(&events, &repaint, BarEvent::WebosPaired(paired)),
+        Err(_) if cancel.is_cancelled() => emit(&events, &repaint, BarEvent::WebosPairCancelled),
+        Err(e) => emit(
+            &events,
+            &repaint,
+            BarEvent::WebosPairFailed(format!("{e:#}")),
+        ),
+    }
+}
+
 fn spawn_driver(
     runtime: &Handle,
     mut base_opts: Options,
@@ -3542,6 +3776,7 @@ fn spawn_driver(
             Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
         let mut preview: Option<PreviewOverlay> = None;
         let mut mirror_preview: Option<MirrorPreview> = None;
+        let mut webos_pair_cancel: Option<CancellationToken> = None;
         let mut wake_cfg = base_opts.wake_config();
         let mut wake: Option<WakeHandle> = None;
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
@@ -3726,7 +3961,10 @@ fn spawn_driver(
                                 if wake_cfg.chimes {
                                     play_chime(Chime::Stop, base_opts.speaker_device());
                                 }
-                                stop_active(&mut active).await;
+                                if let Some(cancel) = webos_pair_cancel.take() {
+                                cancel.cancel();
+                            }
+                            stop_active(&mut active).await;
                                 prefs.on_session_disconnected();
                                 drop_preview(&mut preview).await;
                                 if let Some(w) = &wake {
@@ -3772,6 +4010,9 @@ fn spawn_driver(
                             prefs.hyprland_bindings = hyprland_bindings;
                             prefs.monitors = monitors;
                             prefs.set_session_context(session_context);
+                            if let Some(cancel) = webos_pair_cancel.take() {
+                                cancel.cancel();
+                            }
                             stop_active(&mut active).await;
                             drop_preview(&mut preview).await;
                             if let Some(w) = &wake {
@@ -3886,8 +4127,105 @@ fn spawn_driver(
                         BarAction::SetMode(mode) => {
                             if active.is_none() {
                                 stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                                if let Some(cancel) = webos_pair_cancel.take() {
+                                    cancel.cancel();
+                                }
                                 base_opts.mode = mode;
+                                if mode != Mode::Webos {
+                                    base_opts.webos_tv_id = None;
+                                }
                                 prefs.overlay = base_opts.overlay() && mode != Mode::Android;
+                            }
+                        }
+                        BarAction::SelectWebosTv(tv_id) => {
+                            if active.is_none() {
+                                stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                                base_opts.mode = Mode::Webos;
+                                base_opts.webos_tv_id = tv_id;
+                                prefs.overlay = base_opts.overlay();
+                            }
+                        }
+                        BarAction::WebosDiscover => {
+                            if active.is_some() {
+                                continue;
+                            }
+                            stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                            if let Some(prev) = webos_pair_cancel.take() {
+                                prev.cancel();
+                            }
+                            let cancel = CancellationToken::new();
+                            webos_pair_cancel = Some(cancel.clone());
+                            let tx = events.clone();
+                            let wake_ui = repaint.clone();
+                            tokio::spawn(async move {
+                                emit(&tx, &wake_ui, BarEvent::WebosPairState(WebosPairState::Discovering));
+                                match crate::backend::webos::discover_tvs(cancel.clone()).await {
+                                    Ok(tvs) if tvs.len() == 1 => {
+                                        let target = tvs.into_iter().next().unwrap();
+                                        run_webos_pair_task(target, cancel, tx, wake_ui).await;
+                                    }
+                                    Ok(tvs) => {
+                                        emit(&tx, &wake_ui, BarEvent::WebosDiscovered(tvs));
+                                    }
+                                    Err(_) if cancel.is_cancelled() => {
+                                        emit(&tx, &wake_ui, BarEvent::WebosPairCancelled);
+                                    }
+                                    Err(e) => {
+                                        emit(&tx, &wake_ui, BarEvent::WebosPairFailed(format!("{e:#}")));
+                                    }
+                                }
+                            });
+                        }
+                        BarAction::WebosPair(target) => {
+                            if active.is_some() {
+                                continue;
+                            }
+                            stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                            if let Some(prev) = webos_pair_cancel.take() {
+                                prev.cancel();
+                            }
+                            let cancel = CancellationToken::new();
+                            webos_pair_cancel = Some(cancel.clone());
+                            let tx = events.clone();
+                            let wake_ui = repaint.clone();
+                            tokio::spawn(async move {
+                                run_webos_pair_task(target, cancel, tx, wake_ui).await;
+                            });
+                        }
+                        BarAction::WebosCancelPair => {
+                            if let Some(cancel) = webos_pair_cancel.take() {
+                                cancel.cancel();
+                            }
+                            emit(&events, &repaint, BarEvent::WebosPairCancelled);
+                        }
+                        BarAction::WebosForgetTv(tv_id) => {
+                            if active.is_some() {
+                                continue;
+                            }
+                            stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                            match crate::backend::webos::forget_paired_tv(&tv_id) {
+                                Ok(_) => {
+                                    let tvs = crate::backend::webos::load_paired_tvs();
+                                    if base_opts.webos_tv_id.as_deref() == Some(tv_id.as_str()) {
+                                        base_opts.webos_tv_id = tvs.first().map(|t| t.id.clone());
+                                    }
+                                    emit(&events, &repaint, BarEvent::WebosPairedList(tvs));
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Status {
+                                            text: "Forgot paired LG TV".into(),
+                                            tone: Tone::Info,
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    emit(
+                                        &events,
+                                        &repaint,
+                                        BarEvent::WebosPairFailed(format!("Could not forget TV: {e:#}")),
+                                    );
+                                }
                             }
                         }
                         BarAction::ToggleMirrorPreview => {
@@ -4035,6 +4373,9 @@ fn spawn_driver(
                         }
                         BarAction::Disconnect | BarAction::EmergencyStop => {
                             let had_active = active.is_some();
+                            if let Some(cancel) = webos_pair_cancel.take() {
+                                cancel.cancel();
+                            }
                             stop_active(&mut active).await;
                             if had_active {
                                 prefs.on_session_disconnected();
@@ -4648,6 +4989,9 @@ fn spawn_driver(
                             if let Some(w) = wake.take() {
                                 w.stop().await;
                             }
+                            if let Some(cancel) = webos_pair_cancel.take() {
+                                cancel.cancel();
+                            }
                             stop_active(&mut active).await;
                             stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
                             drop_preview(&mut preview).await;
@@ -4941,6 +5285,7 @@ impl BarApp {
     /// The pill stays one row high for ordinary replies and shows only warnings and errors.
     fn status_needs_attention(&self, now: Instant) -> bool {
         self.state.double_escape.armed_at(now)
+            || self.state.webos_pair_state.is_busy()
             || (!self.state.status_line.is_empty()
                 && matches!(self.state.status_tone, Tone::Warning | Tone::Error))
     }
@@ -5896,38 +6241,110 @@ impl BarApp {
                     .right();
             }
             if !targets.is_empty() {
-                let mut selected = self.state.base_opts.mode;
                 let idle = !self.state.is_active();
+                let selected_label = self.state.selected_target_label();
+                let paired_tvs = self.state.webos_paired_tvs.clone();
+                let discovered_tvs = self.state.webos_discovered_tvs.clone();
+                let current_mode = self.state.base_opts.mode;
+                let current_tv_id = self.state.selected_webos_tv_id.clone();
+                let mut chosen_action: Option<BarAction> = None;
+                let mut chosen_mode: Option<Mode> = None;
+                let mut chosen_tv_id: Option<String> = None;
                 let combo = ui
                     .add_enabled_ui(idle, |ui| {
                         egui::ComboBox::from_id_salt("bar_target_mode")
-                            .width(80.0)
+                            .width(96.0)
                             .selected_text(
-                                RichText::new(target_mode_label(selected))
-                                    .size(12.0)
-                                    .color(if idle { p.text } else { p.muted }),
+                                RichText::new(&selected_label).size(12.0).color(if idle {
+                                    p.text
+                                } else {
+                                    p.muted
+                                }),
                             )
                             .show_ui(ui, |ui| {
-                                for mode in &targets {
-                                    ui.selectable_value(
-                                        &mut selected,
-                                        *mode,
-                                        target_mode_label(*mode),
-                                    );
+                                for mode in targets.iter().copied().filter(|m| *m != Mode::Webos) {
+                                    if ui
+                                        .selectable_label(
+                                            current_mode == mode,
+                                            target_mode_label(mode),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen_mode = Some(mode);
+                                    }
+                                }
+                                if paired_tvs.is_empty() {
+                                    if discovered_tvs.is_empty() {
+                                        if ui
+                                            .selectable_label(current_mode == Mode::Webos, "LG TV…")
+                                            .clicked()
+                                        {
+                                            chosen_action = Some(BarAction::WebosDiscover);
+                                        }
+                                    } else {
+                                        for tv in &discovered_tvs {
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    format!("Pair: {}", tv.name),
+                                                )
+                                                .clicked()
+                                            {
+                                                chosen_action =
+                                                    Some(BarAction::WebosPair(tv.clone()));
+                                            }
+                                        }
+                                        if ui.selectable_label(false, "Search again…").clicked() {
+                                            chosen_action = Some(BarAction::WebosDiscover);
+                                        }
+                                    }
+                                } else {
+                                    for tv in &paired_tvs {
+                                        let is_selected = current_mode == Mode::Webos
+                                            && current_tv_id.as_deref() == Some(tv.id.as_str());
+                                        if ui.selectable_label(is_selected, &tv.name).clicked() {
+                                            chosen_tv_id = Some(tv.id.clone());
+                                        }
+                                    }
+                                    for tv in &discovered_tvs {
+                                        if !paired_tvs
+                                            .iter()
+                                            .any(|p| p.id == tv.id || p.address == tv.address)
+                                            && ui
+                                                .selectable_label(
+                                                    false,
+                                                    format!("Pair: {}", tv.name),
+                                                )
+                                                .clicked()
+                                        {
+                                            chosen_action = Some(BarAction::WebosPair(tv.clone()));
+                                        }
+                                    }
                                 }
                             })
                     })
                     .inner
                     .response
                     .on_hover_text(if idle {
-                        "Choose capture target (desktop, iPhone, or other remote target)"
+                        "Choose capture target (desktop, iPhone, or paired LG TV)"
                     } else {
                         "Disconnect before switching targets"
                     });
                 drag_left = combo.rect.right();
-                if selected != self.state.base_opts.mode
-                    && let Some(action) = self.state.select_mode(selected)
+                if let Some(mode) = chosen_mode
+                    && let Some(action) = self.state.select_mode(mode)
                 {
+                    self.dispatch(action);
+                } else if let Some(tv_id) = chosen_tv_id
+                    && let Some(action) = self.state.select_webos_tv(tv_id)
+                {
+                    self.dispatch(action);
+                } else if let Some(action) = chosen_action {
+                    if matches!(action, BarAction::WebosDiscover) {
+                        self.state.webos_pair_state = WebosPairState::Discovering;
+                        self.state.status_line = "Searching for LG TVs…".into();
+                        self.state.status_tone = Tone::Info;
+                    }
                     self.dispatch(action);
                 }
             }
@@ -6056,8 +6473,8 @@ impl BarApp {
                 !session_running && overlay_supported,
                 false,
             )
-            .on_hover_text(if self.state.base_opts.mode == Mode::Ios {
-                "Show Skydive's drawings and replies on this computer"
+            .on_hover_text(if self.state.base_opts.mode.uses_mirror_overlay() {
+                "Show Skydive's drawings and replies in the floating live view on this computer"
             } else if actions {
                 "Click-through desktop ink overlay and configured @ff actions"
             } else {
@@ -6287,6 +6704,19 @@ impl BarApp {
                     if let Some(status) = self.status_text(now) {
                         Self::show_status(ui, status);
                     }
+                    if self.state.webos_pair_state.is_busy()
+                        && button(
+                            ui,
+                            "Cancel",
+                            p.ghost_tint(),
+                            Lead::None,
+                            true,
+                            ButtonSpec::GHOST,
+                        )
+                        .clicked()
+                    {
+                        self.dispatch(BarAction::WebosCancelPair);
+                    }
                 });
             });
         });
@@ -6307,7 +6737,7 @@ impl BarApp {
         let mut inject_clicked = false;
         let mut promote_clicked = false;
         let mut save_task_memory = None;
-        if !self.state.base_opts.mode.is_mobile()
+        if !self.state.base_opts.mode.is_remote()
             && self.state.connection == ConnectionState::Disconnected
             && !self.state.sign_in.is_in_progress()
         {
@@ -6332,7 +6762,7 @@ impl BarApp {
                             .strong()
                             .color(p.text),
                     );
-                    if !self.state.base_opts.mode.is_mobile() {
+                    if !self.state.base_opts.mode.is_remote() {
                         let cli_override = self.state.base_opts.task_memory_cli_override();
                         let editable = !self.state.is_active() && cli_override.is_none();
                         let mut enabled = self.state.base_opts.task_memory_enabled();
@@ -6858,7 +7288,7 @@ impl BarApp {
     ) {
         let typewriter_supported = self.state.typewriter_supported();
         let is_windows_mode = self.state.base_opts.mode == Mode::Windows;
-        let show_task_memory = !self.state.base_opts.mode.is_mobile();
+        let show_task_memory = !self.state.base_opts.mode.is_remote();
         let windows_monitors = self.state.windows_monitors.clone();
         ui.horizontal_wrapped(|ui| {
             row_label(ui, p, "Bar");
@@ -6903,6 +7333,11 @@ impl BarApp {
                 self.apply_saved_config(ui.ctx(), &cfg);
             }
         });
+        let webos_mode = self.state.base_opts.mode == Mode::Webos;
+        let webos_idle = !self.state.is_active();
+        let webos_pair_busy = self.state.webos_pair_state.is_busy();
+        let webos_paired_tv = self.state.selected_webos_tv().cloned();
+        let mut webos_action: Option<BarAction> = None;
         let s = &mut self.state.settings;
 
         // Theme + Reasoning effort
@@ -7291,6 +7726,111 @@ impl BarApp {
             }
         }
 
+        if webos_mode {
+            ui.horizontal(|ui| {
+                row_label(ui, p, "LG TV");
+                if let Some(tv) = &webos_paired_tv {
+                    ui.label(RichText::new(&tv.name).size(12.5).color(p.text));
+                    if button(
+                        ui,
+                        "Forget TV",
+                        p.ghost_tint(),
+                        Lead::None,
+                        webos_idle && !webos_pair_busy,
+                        ButtonSpec::GHOST,
+                    )
+                    .on_hover_text("Remove saved pairing key and certificate pin for this TV")
+                    .clicked()
+                    {
+                        webos_action = Some(BarAction::WebosForgetTv(tv.id.clone()));
+                    }
+                } else {
+                    ui.label(RichText::new("Not paired").size(12.5).color(p.muted));
+                }
+                if button(
+                    ui,
+                    "Find TVs",
+                    p.secondary_tint(),
+                    Lead::None,
+                    webos_idle && !webos_pair_busy,
+                    ButtonSpec::CHIP,
+                )
+                .on_hover_text("Scan the local network for LG webOS TVs to pair")
+                .clicked()
+                {
+                    webos_action = Some(BarAction::WebosDiscover);
+                }
+            });
+            ui.horizontal(|ui| {
+                row_label(ui, p, "TV address");
+                let resp = ui
+                    .add_sized(
+                        Vec2::new(260.0, 24.0),
+                        TextEdit::singleline(&mut s.webos_url)
+                            .font(FontId::proportional(12.5))
+                            .hint_text(
+                                RichText::new("Optional IP, e.g. 192.168.0.67").color(p.faint),
+                            ),
+                    )
+                    .on_hover_text(
+                        "Optional LG webOS TV IP or hostname if automatic discovery cannot find it",
+                    );
+                if resp.changed() {
+                    *mark_debounced = true;
+                }
+                if resp.lost_focus() && s.dirty_since.is_some() {
+                    *save_immediate = true;
+                }
+                let can_pair_manual =
+                    webos_idle && !webos_pair_busy && !s.webos_url.trim().is_empty();
+                if button(
+                    ui,
+                    "Pair",
+                    p.secondary_tint(),
+                    Lead::None,
+                    can_pair_manual,
+                    ButtonSpec::CHIP,
+                )
+                .on_hover_text("Pair directly with the TV at this address")
+                .clicked()
+                    && let Ok(target) = crate::backend::webos::manual_discovered_tv(&s.webos_url)
+                {
+                    webos_action = Some(BarAction::WebosPair(target));
+                }
+            });
+            ui.horizontal(|ui| {
+                row_label(ui, p, "TV toasts");
+                segmented(ui, p, |ui| {
+                    for (enabled, label, hint) in [
+                        (
+                            true,
+                            "on",
+                            "Show brief Skydive text1 replies as native LG TV toast notifications",
+                        ),
+                        (
+                            false,
+                            "off",
+                            "Show replies only in the computer mirror window (no TV popups)",
+                        ),
+                    ] {
+                        let tint = if s.webos_toasts == enabled {
+                            p.segment_on()
+                        } else {
+                            p.segment_off()
+                        };
+                        if button(ui, label, tint, Lead::None, true, ButtonSpec::SEGMENT)
+                            .on_hover_text(hint)
+                            .clicked()
+                            && s.webos_toasts != enabled
+                        {
+                            s.webos_toasts = enabled;
+                            *save_immediate = true;
+                        }
+                    }
+                });
+            });
+        }
+
         #[cfg(target_os = "linux")]
         ui.horizontal(|ui| {
             row_label(ui, p, "Portal input");
@@ -7497,6 +8037,14 @@ impl BarApp {
         }
         if ctx_resp.lost_focus() && s.dirty_since.is_some() {
             *save_immediate = true;
+        }
+        if let Some(action) = webos_action {
+            if matches!(action, BarAction::WebosDiscover) {
+                self.state.webos_pair_state = WebosPairState::Discovering;
+                self.state.status_line = "Searching for LG TVs…".into();
+                self.state.status_tone = Tone::Info;
+            }
+            self.dispatch(action);
         }
 
         // Updates row
@@ -8468,6 +9016,7 @@ impl BarApp {
             Mode::Sandbox => "Sandbox",
             Mode::Android => "Android",
             Mode::Ios => "iOS",
+            Mode::Webos => "webOS",
         }
     }
 
@@ -14432,7 +14981,7 @@ mod tests {
         };
         assert_eq!(
             state.available_target_modes(),
-            vec![expected_desktop, Mode::Ios]
+            vec![expected_desktop, Mode::Ios, Mode::Webos]
         );
         assert_eq!(state.select_mode(expected_desktop), None);
         assert_eq!(
@@ -14440,11 +14989,16 @@ mod tests {
             Some(BarAction::SetMode(Mode::Ios))
         );
         assert_eq!(state.base_opts.mode, Mode::Ios);
+        assert_eq!(
+            state.select_mode(Mode::Webos),
+            Some(BarAction::SetMode(Mode::Webos))
+        );
+        assert_eq!(state.base_opts.mode, Mode::Webos);
 
         // Switching is blocked while connected/connecting.
         state.connection = ConnectionState::Connected;
         assert_eq!(state.select_mode(expected_desktop), None);
-        assert_eq!(state.base_opts.mode, Mode::Ios);
+        assert_eq!(state.base_opts.mode, Mode::Webos);
 
         // Switching back works once disconnected.
         state.connection = ConnectionState::Disconnected;
@@ -14460,6 +15014,61 @@ mod tests {
         ]));
         assert!(sandbox.available_target_modes().is_empty());
         assert_eq!(sandbox.select_mode(Mode::Ios), None);
+        assert_eq!(sandbox.select_mode(Mode::Webos), None);
+    }
+
+    #[test]
+    fn bar_settings_persist_webos_address_and_toasts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall/config.toml");
+        let mut opts = Options::parse_from(["freefall", "--mode", "webos", "--bar", "--no-mic"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        assert!(state.settings.webos_toasts);
+        state.settings.webos_url = "192.168.0.67".into();
+        state.settings.webos_toasts = false;
+        let saved = state.settings.save_now().expect("save webos settings");
+        assert_eq!(saved.webos_url.as_deref(), Some("192.168.0.67"));
+        assert_eq!(saved.webos_toasts, Some(false));
+        let reloaded = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(reloaded.webos_url.as_deref(), Some("192.168.0.67"));
+        assert_eq!(reloaded.webos_toasts, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn bar_webos_pairing_events_and_selection_flow() {
+        let mut state = BarState::new(Options::parse_from([
+            "freefall", "--mode", "linux", "--bar", "--no-mic",
+        ]));
+        assert_eq!(state.selected_target_label(), "Linux");
+        assert!(state.webos_paired_tvs.is_empty());
+
+        state.apply_bar_event(BarEvent::WebosPairState(WebosPairState::Pairing {
+            tv_name: "LG OLED77G5WUA".into(),
+            remaining_secs: Some(45),
+        }));
+        assert!(state.webos_pair_state.is_busy());
+        assert_eq!(state.status_line, "Accept on your TV (45s)");
+
+        let paired = crate::backend::webos::PairedTv {
+            id: "uuid-g5".into(),
+            name: "LG OLED77G5WUA".into(),
+            address: "192.168.0.67".into(),
+            url: "wss://192.168.0.67:3001".into(),
+            client_key: "key-1".into(),
+            cert_sha256: Some("abc".into()),
+        };
+        state.apply_bar_event(BarEvent::WebosPaired(paired));
+        assert!(!state.webos_pair_state.is_busy());
+        assert_eq!(state.base_opts.mode, Mode::Webos);
+        assert_eq!(state.selected_target_label(), "LG OLED77G5WUA");
+        assert_eq!(state.selected_webos_tv_id.as_deref(), Some("uuid-g5"));
+
+        // Forget clears selection cleanly.
+        state.apply_bar_event(BarEvent::WebosPairedList(Vec::new()));
+        assert_eq!(state.selected_webos_tv_id, None);
+        assert_eq!(state.selected_target_label(), "LG TV…");
     }
 
     #[test]
