@@ -33,6 +33,7 @@ impl BarState {
                 self.profile_usage.retain(&accounts);
                 if accounts.current != *previous {
                     self.diagnostics = DiagnosticsState::default();
+                    self.usage = usage::Meter::default();
                     self.sign_in = SignInUiState::Idle;
                     self.status_line.clear();
                     self.status_tone = Tone::Info;
@@ -278,14 +279,6 @@ impl ProfileUsage {
     }
 }
 
-fn age_label(age: Duration) -> String {
-    match age.as_secs() / 60 {
-        0 => "just now".into(),
-        minutes @ 1..60 => format!("{minutes} min ago"),
-        minutes => format!("{} h ago", minutes / 60),
-    }
-}
-
 impl BarApp {
     pub(super) fn profile_usage_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if self.state.base_opts.accounts.profiles.is_empty() {
@@ -322,7 +315,7 @@ impl BarApp {
                     Some((Ok(usage), checked)) => {
                         ui.ctx().request_repaint_after(Duration::from_secs(30));
                         (
-                            format!("{usage} · {}", age_label(checked.elapsed())),
+                            format!("{usage} · {}", usage::age_label(checked.elapsed())),
                             if usage.reached { p.amber } else { p.muted },
                         )
                     }

@@ -2205,6 +2205,7 @@ argv = ["uname", "-sm"]
             play_audio: Some(false),
             speaker_device: Some("config-speaker".into()),
             speak_labels: Some(false),
+            usage_reminders: Some(true),
             reasoning_effort: Some("low".into()),
             fps: Some(24.0),
             timeout: Some(180.0),
