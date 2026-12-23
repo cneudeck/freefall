@@ -611,6 +611,7 @@ pub enum BarAction {
     },
     PauseActions(bool),
     SetMode(Mode),
+    ToggleMirrorPreview,
     SetMic(bool),
     SetOverlayVisible(bool),
     Disconnect,
@@ -1412,6 +1413,11 @@ enum BarEvent {
     WindowsMonitors(Vec<WindowsMonitorInfo>),
     /// Live desktop overlay visibility of the active session or preview; `None` when unavailable.
     LiveOverlay(Option<bool>),
+    /// Offline live-view mirror overlay state for remote targets (iOS / webOS).
+    MirrorPreview {
+        active: bool,
+        starting: bool,
+    },
     /// Normalized standby microphone level (`0.0..=1.0`) from the wake-word listener.
     WakeMicLevel(f32),
     DiagnosticsReport(Box<ProbeReport>),
@@ -1494,6 +1500,8 @@ pub struct BarState {
     pub wake_ready: bool,
     pub overlay: bool,
     pub live_overlay: Option<bool>,
+    pub mirror_preview: bool,
+    pub mirror_preview_starting: bool,
     pub hyprland_bindings: bool,
     pub monitors: Monitors,
     #[cfg(target_os = "linux")]
@@ -1569,6 +1577,8 @@ impl BarState {
             wake_ready: false,
             overlay,
             live_overlay: None,
+            mirror_preview: false,
+            mirror_preview_starting: false,
             hyprland_bindings,
             monitors,
             #[cfg(target_os = "linux")]
@@ -1618,7 +1628,42 @@ impl BarState {
         self.compositor = detected_compositor(next);
         self.layer_shell_available = typewriter_supported_for(next, self.compositor);
         self.overlay = self.base_opts.overlay() && next != Mode::Android;
+        self.mirror_preview = false;
+        self.mirror_preview_starting = false;
+        self.live_overlay = None;
         Some(BarAction::SetMode(next))
+    }
+
+    /// Whether the current mode supports opening the floating live-view mirror overlay
+    /// before connecting to Skydive.
+    pub fn can_preview_mirror(&self) -> bool {
+        self.base_opts.mode.uses_mirror_overlay()
+            && !self.is_active()
+            && !self.base_opts.ios_text_only()
+    }
+
+    /// Toggle the offline floating live-view overlay for remote devices (iOS / webOS).
+    pub fn toggle_mirror_preview(&mut self) -> Option<BarAction> {
+        if self.is_active() || !self.base_opts.mode.uses_mirror_overlay() {
+            return None;
+        }
+        if self.mirror_preview || self.mirror_preview_starting {
+            self.mirror_preview = false;
+            self.mirror_preview_starting = false;
+            self.live_overlay = None;
+            return Some(BarAction::ToggleMirrorPreview);
+        }
+        if self.base_opts.ios_text_only() {
+            let msg = "Set Phone replies to window in Settings to open the live view";
+            self.status_line = msg.into();
+            self.status_tone = Tone::Warning;
+            self.push_log(LogKind::Status, msg);
+            return None;
+        }
+        self.mirror_preview_starting = true;
+        self.status_line = "Starting live view…".into();
+        self.status_tone = Tone::Info;
+        Some(BarAction::ToggleMirrorPreview)
     }
 
     /// Promote only the controls the user explicitly chose to remember.
@@ -1800,7 +1845,7 @@ impl BarState {
 
     /// Whether the Test overlay control can draw in the current mode and connection state.
     pub fn can_test_overlay(&self) -> bool {
-        self.overlay && (self.base_opts.mode != Mode::Ios || self.live_overlay.is_some())
+        self.overlay && (!self.base_opts.mode.uses_mirror_overlay() || self.live_overlay.is_some())
     }
 
     /// Toggle local overlay ink visibility without erasing drawings when a desktop overlay is live.
@@ -2693,11 +2738,19 @@ impl BarState {
                 self.windows_monitors = monitors;
             }
             BarEvent::LiveOverlay(visible) => {
-                self.live_overlay = if self.connection == ConnectionState::Disconnected {
-                    None
-                } else {
-                    visible
-                };
+                self.live_overlay =
+                    if self.connection == ConnectionState::Disconnected && !self.mirror_preview {
+                        None
+                    } else {
+                        visible
+                    };
+            }
+            BarEvent::MirrorPreview { active, starting } => {
+                self.mirror_preview = active;
+                self.mirror_preview_starting = starting;
+                if !active && !starting && self.connection == ConnectionState::Disconnected {
+                    self.live_overlay = None;
+                }
             }
             BarEvent::WakeMicLevel(level) => {
                 if !self.is_active() {
@@ -2988,6 +3041,208 @@ struct PreviewOverlay {
     screen: Screen,
 }
 
+struct MirrorPreview {
+    mode: Mode,
+    overlay: bool,
+    ios_view: IosView,
+    shared_renderer: Arc<Mutex<Option<(Renderer, Screen)>>>,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<Option<Backend>>,
+}
+
+impl MirrorPreview {
+    fn renderer_and_screen(&self) -> Option<(Renderer, Screen)> {
+        self.shared_renderer.lock().unwrap().clone()
+    }
+}
+
+fn start_mirror_preview(
+    preview_opts: Options,
+    events: &mpsc::UnboundedSender<BarEvent>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+) -> MirrorPreview {
+    let mode = preview_opts.mode;
+    let overlay = preview_opts.overlay();
+    let ios_view = preview_opts.ios_view();
+    let shared_renderer: Arc<Mutex<Option<(Renderer, Screen)>>> = Arc::new(Mutex::new(None));
+    let shared_clone = shared_renderer.clone();
+    let cancel = CancellationToken::new();
+    let cancel_child = cancel.clone();
+    let events_clone = events.clone();
+    let repaint_clone = repaint.clone();
+
+    emit(
+        events,
+        repaint,
+        BarEvent::MirrorPreview {
+            active: false,
+            starting: true,
+        },
+    );
+
+    let task = tokio::spawn(async move {
+        let opened = tokio::select! {
+            biased;
+            _ = cancel_child.cancelled() => return None,
+            opened = Backend::open(&preview_opts) => opened,
+        };
+        let backend = match opened {
+            Ok(backend) => backend,
+            Err(e) => {
+                emit_session(
+                    &events_clone,
+                    &repaint_clone,
+                    SessionEvent::Log(format!("Live view error: {e:#}")),
+                );
+                emit_session(
+                    &events_clone,
+                    &repaint_clone,
+                    SessionEvent::Status {
+                        text: format!("Live view failed: {e}"),
+                        tone: Tone::Error,
+                    },
+                );
+                emit(
+                    &events_clone,
+                    &repaint_clone,
+                    BarEvent::MirrorPreview {
+                        active: false,
+                        starting: false,
+                    },
+                );
+                return None;
+            }
+        };
+        if let Some(renderer) = backend.renderer.clone() {
+            *shared_clone.lock().unwrap() = Some((renderer, backend.screen));
+        }
+        emit(
+            &events_clone,
+            &repaint_clone,
+            BarEvent::MirrorPreview {
+                active: true,
+                starting: false,
+            },
+        );
+        emit(
+            &events_clone,
+            &repaint_clone,
+            BarEvent::LiveOverlay(backend.renderer.as_ref().map(|_| true)),
+        );
+        emit_session(
+            &events_clone,
+            &repaint_clone,
+            SessionEvent::Status {
+                text: "Live view active (not connected to Skydive)".into(),
+                tone: Tone::Info,
+            },
+        );
+
+        let fps = preview_opts.fps().clamp(1.0, 10.0);
+        let mut ticker = tokio::time::interval(Duration::from_secs_f64(1.0 / fps));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut window_closed = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel_child.cancelled() => break,
+                _ = ticker.tick() => {
+                    if !backend.mirror_window_open() {
+                        window_closed = true;
+                        break;
+                    }
+                    if let Err(err) = backend.capture.jpeg().await {
+                        eprintln!("[MIRROR] Preview frame failed: {err:#}");
+                    }
+                }
+            }
+        }
+        *shared_clone.lock().unwrap() = None;
+        if window_closed {
+            emit(
+                &events_clone,
+                &repaint_clone,
+                BarEvent::MirrorPreview {
+                    active: false,
+                    starting: false,
+                },
+            );
+            emit(&events_clone, &repaint_clone, BarEvent::LiveOverlay(None));
+            emit_session(
+                &events_clone,
+                &repaint_clone,
+                SessionEvent::Status {
+                    text: "Live view closed".into(),
+                    tone: Tone::Info,
+                },
+            );
+            return None;
+        }
+        Some(backend)
+    });
+
+    MirrorPreview {
+        mode,
+        overlay,
+        ios_view,
+        shared_renderer,
+        cancel,
+        task,
+    }
+}
+
+async fn stop_mirror_preview(
+    mirror_preview: &mut Option<MirrorPreview>,
+    events: &mpsc::UnboundedSender<BarEvent>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+) {
+    if let Some(mp) = mirror_preview.take() {
+        mp.cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), mp.task).await;
+        emit(
+            events,
+            repaint,
+            BarEvent::MirrorPreview {
+                active: false,
+                starting: false,
+            },
+        );
+        emit(events, repaint, BarEvent::LiveOverlay(None));
+    }
+}
+
+async fn take_mirror_preview_backend(
+    mirror_preview: &mut Option<MirrorPreview>,
+    session_opts: &Options,
+    events: &mpsc::UnboundedSender<BarEvent>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+) -> Option<Backend> {
+    let mp = mirror_preview.take()?;
+    let compatible = mp.mode == session_opts.mode
+        && mp.overlay == session_opts.overlay()
+        && mp.ios_view == session_opts.ios_view()
+        && !session_opts.ios_text_only();
+    mp.cancel.cancel();
+    let backend = tokio::time::timeout(Duration::from_secs(3), mp.task)
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .flatten();
+    emit(
+        events,
+        repaint,
+        BarEvent::MirrorPreview {
+            active: false,
+            starting: false,
+        },
+    );
+    let backend = backend.filter(|b| compatible && b.mirror_window_open())?;
+    if let Some(renderer) = &backend.renderer {
+        let _ = renderer.reset().await;
+    }
+    Some(backend)
+}
+
 async fn clear_preview(preview: &mut Option<PreviewOverlay>) {
     if let Some(p) = preview.as_ref() {
         let _ = p
@@ -3085,6 +3340,7 @@ impl DriverPrefs {
 
 fn start_session(
     session_opts: Options,
+    prebuilt_backend: Option<Backend>,
     trace: &Trace,
     events: &mpsc::UnboundedSender<BarEvent>,
     repaint: &Arc<Mutex<Option<egui::Context>>>,
@@ -3137,10 +3393,13 @@ fn start_session(
             &repaint_clone,
             SessionEvent::State(ConnectionState::Connecting),
         );
-        let opened = tokio::select! {
-            biased;
-            _ = cancel_child.cancelled() => return,
-            opened = Backend::open(&session_opts) => opened,
+        let opened = match prebuilt_backend {
+            Some(backend) => Ok(backend),
+            None => tokio::select! {
+                biased;
+                _ = cancel_child.cancelled() => return,
+                opened = Backend::open(&session_opts) => opened,
+            },
         };
         let backend = match opened {
             Ok(backend) => backend,
@@ -3272,6 +3531,7 @@ fn spawn_driver(
         let mut auth_probe: Option<tokio::task::JoinHandle<()>> =
             Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
         let mut preview: Option<PreviewOverlay> = None;
+        let mut mirror_preview: Option<MirrorPreview> = None;
         let mut wake_cfg = base_opts.wake_config();
         let mut wake: Option<WakeHandle> = None;
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
@@ -3431,8 +3691,16 @@ fn spawn_driver(
                                     },
                                 );
                                 let session_opts = prefs.wake_session_options(&base_opts);
+                                let reused = take_mirror_preview_backend(
+                                    &mut mirror_preview,
+                                    &session_opts,
+                                    &events,
+                                    &repaint,
+                                )
+                                .await;
                                 active = start_session(
                                     session_opts,
+                                    reused,
                                     &trace,
                                     &events,
                                     &repaint,
@@ -3500,8 +3768,16 @@ fn spawn_driver(
                                 w.set_phase(WakePhase::Active);
                             }
                             let session_opts = prefs.session_options(&base_opts, prompt, mic);
+                            let reused = take_mirror_preview_backend(
+                                &mut mirror_preview,
+                                &session_opts,
+                                &events,
+                                &repaint,
+                            )
+                            .await;
                             active = start_session(
                                 session_opts,
+                                reused,
                                 &trace,
                                 &events,
                                 &repaint,
@@ -3599,8 +3875,56 @@ fn spawn_driver(
                         }
                         BarAction::SetMode(mode) => {
                             if active.is_none() {
+                                stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
                                 base_opts.mode = mode;
                                 prefs.overlay = base_opts.overlay() && mode != Mode::Android;
+                            }
+                        }
+                        BarAction::ToggleMirrorPreview => {
+                            if active.is_some() || !base_opts.mode.uses_mirror_overlay() {
+                                continue;
+                            }
+                            if mirror_preview
+                                .as_ref()
+                                .is_some_and(|mp| !mp.task.is_finished())
+                            {
+                                stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Status {
+                                        text: "Live view stopped".into(),
+                                        tone: Tone::Info,
+                                    },
+                                );
+                            } else {
+                                stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                                drop_preview(&mut preview).await;
+                                let mut preview_opts = prefs.session_options(&base_opts, None, false);
+                                preview_opts.set_overlay(true);
+                                if preview_opts.ios_text_only() {
+                                    emit(
+                                        &events,
+                                        &repaint,
+                                        BarEvent::MirrorPreview {
+                                            active: false,
+                                            starting: false,
+                                        },
+                                    );
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log(
+                                            "Set Phone replies to window in Settings to open the live view".into(),
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                mirror_preview = Some(start_mirror_preview(
+                                    preview_opts,
+                                    &events,
+                                    &repaint,
+                                ));
                             }
                         }
                         BarAction::SetMic(enabled) => {
@@ -3620,6 +3944,44 @@ fn spawn_driver(
                                     .is_err()
                                 {
                                     emit(&events, &repaint, BarEvent::LiveOverlay(None));
+                                }
+                            } else if let Some((renderer, _)) =
+                                mirror_preview.as_ref().and_then(MirrorPreview::renderer_and_screen)
+                            {
+                                match renderer.set_visible(visible).await {
+                                    Ok(()) => {
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::OverlayVisible(visible),
+                                        );
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::Status {
+                                                text: if visible {
+                                                    "Overlay ink shown".into()
+                                                } else {
+                                                    "Overlay ink hidden".into()
+                                                },
+                                                tone: Tone::Info,
+                                            },
+                                        );
+                                    }
+                                    Err(e) => {
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::OverlayVisible(!visible),
+                                        );
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::Log(format!(
+                                                "Overlay visibility failed: {e:#}"
+                                            )),
+                                        );
+                                    }
                                 }
                             } else if let Some(p) = &preview {
                                 match p.renderer.set_visible(visible).await {
@@ -3667,6 +4029,7 @@ fn spawn_driver(
                             if had_active {
                                 prefs.on_session_disconnected();
                             }
+                            stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
                             drop_preview(&mut preview).await;
                             if let Some(w) = &wake {
                                 w.set_phase(WakePhase::Standby);
@@ -3877,6 +4240,31 @@ fn spawn_driver(
                                 }
                                 continue;
                             }
+                            if let Some((renderer, screen)) =
+                                mirror_preview.as_ref().and_then(MirrorPreview::renderer_and_screen)
+                            {
+                                let _ = renderer.set_visible(true).await;
+                                let _ = renderer
+                                    .status("freefall Live View Overlay Test", Tone::Info)
+                                    .await;
+                                if let Err(e) = demo::draw_sample_overlay(&renderer, screen).await {
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log(format!("Overlay test failed: {e:#}")),
+                                    );
+                                } else {
+                                    emit(&events, &repaint, BarEvent::LiveOverlay(Some(true)));
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log(
+                                            "Rendered sample ink over live view overlay".into(),
+                                        ),
+                                    );
+                                }
+                                continue;
+                            }
                             if preview.is_none() {
                                 let mut preview_opts = base_opts.clone();
                                 preview_opts.set_overlay(overlay);
@@ -3938,6 +4326,15 @@ fn spawn_driver(
                         BarAction::ClearOverlay => {
                             if let Some(session) = &active {
                                 let _ = session.control.send(ControlCommand::ClearOverlay).await;
+                            }
+                            if let Some((renderer, _)) =
+                                mirror_preview.as_ref().and_then(MirrorPreview::renderer_and_screen)
+                            {
+                                let _ = renderer
+                                    .apply(&json!({"type": "annotations.clear"}))
+                                    .await;
+                                let _ = renderer.status("", Tone::Info).await;
+                                let _ = renderer.set_visible(true).await;
                             }
                             clear_preview(&mut preview).await;
                             emit_session(&events, &repaint, SessionEvent::Cleared);
@@ -4242,6 +4639,7 @@ fn spawn_driver(
                                 w.stop().await;
                             }
                             stop_active(&mut active).await;
+                            stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
                             drop_preview(&mut preview).await;
                             break;
                         }
@@ -4260,6 +4658,7 @@ fn spawn_driver(
             w.stop().await;
         }
         stop_active(&mut active).await;
+        stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
         drop_preview(&mut preview).await;
         crate::usage::finish_checks(&usage_cancel, &mut usage_checks).await;
     })
@@ -5631,6 +6030,33 @@ impl BarApp {
             });
             prefs_changed |= overlay_btn.clicked();
 
+            if self.state.base_opts.mode.uses_mirror_overlay() {
+                let mut live_view =
+                    self.state.mirror_preview || self.state.mirror_preview_starting;
+                let can_preview = self.state.can_preview_mirror();
+                let preview_btn = toggle_chip(
+                    ui,
+                    &p,
+                    &mut live_view,
+                    "Live view",
+                    can_preview,
+                    self.state.mirror_preview_starting,
+                )
+                .on_hover_text(if session_running {
+                    "Live view is active while connected"
+                } else if self.state.base_opts.ios_text_only() {
+                    "Set Phone replies to window in Settings to preview the live screen"
+                } else {
+                    "Show a floating, pinned live view of what Skydive sees without starting a session"
+                });
+                if can_preview
+                    && preview_btn.clicked()
+                    && let Some(action) = self.state.toggle_mirror_preview()
+                {
+                    self.dispatch(action);
+                }
+            }
+
             if self.state.base_opts.mode == Mode::Linux
                 && self.state.compositor == Compositor::Hyprland
             {
@@ -5694,11 +6120,11 @@ impl BarApp {
                     can_test,
                     ButtonSpec::CHIP,
                 );
-                let test_hint = if self.state.base_opts.mode == Mode::Ios {
+                let test_hint = if self.state.base_opts.mode.uses_mirror_overlay() {
                     if can_test {
-                        "Draw a sample box and label on the active phone mirror window"
+                        "Draw a sample box and label on the active live view overlay"
                     } else {
-                        "Connect with Phone replies set to window to test drawings"
+                        "Open Live view or connect (with Phone replies set to window) to test drawings"
                     }
                 } else {
                     "Draw a local sample click-through ink box & label"
@@ -13909,5 +14335,43 @@ mod tests {
             Some("http://127.0.0.1:19100")
         );
         Ok(())
+    }
+
+    #[test]
+    fn bar_mirror_preview_toggles_and_enables_overlay_controls_offline() {
+        let opts = Options::parse_from(["freefall", "--mode", "ios", "--bar", "--no-mic"]);
+        let mut state = BarState::new(opts);
+        assert!(state.can_preview_mirror());
+        assert!(!state.can_test_overlay());
+
+        assert_eq!(
+            state.toggle_mirror_preview(),
+            Some(BarAction::ToggleMirrorPreview)
+        );
+        assert!(state.mirror_preview_starting);
+        assert!(!state.mirror_preview);
+
+        // Once the mirror preview opens, LiveOverlay stays active while disconnected.
+        state.apply_bar_event(BarEvent::MirrorPreview {
+            active: true,
+            starting: false,
+        });
+        state.apply_bar_event(BarEvent::LiveOverlay(Some(true)));
+        assert!(state.mirror_preview);
+        assert!(!state.mirror_preview_starting);
+        assert!(state.can_test_overlay());
+        assert_eq!(
+            state.toggle_overlay_visibility(),
+            Some(BarAction::SetOverlayVisible(false))
+        );
+
+        // Closing the preview clears live_overlay while disconnected.
+        state.apply_bar_event(BarEvent::MirrorPreview {
+            active: false,
+            starting: false,
+        });
+        assert!(!state.mirror_preview);
+        assert_eq!(state.live_overlay, None);
+        assert!(!state.can_test_overlay());
     }
 }

@@ -520,6 +520,10 @@ impl IosCapture {
         }
     }
 
+    pub fn mirror_window_open(&self) -> bool {
+        self.mirror.as_ref().is_some_and(Mirror::is_window_open)
+    }
+
     fn ensure_mjpeg_task(&self) {
         let Some(url) = self.mjpeg_url.clone() else {
             return;

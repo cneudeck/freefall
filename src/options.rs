@@ -107,6 +107,12 @@ impl Mode {
     pub fn is_mobile(self) -> bool {
         matches!(self, Self::Android | Self::Ios)
     }
+
+    /// True for remote-device targets whose live feed and Skydive ink render in
+    /// the floating desktop mirror overlay (e.g. iOS, webOS).
+    pub fn uses_mirror_overlay(self) -> bool {
+        matches!(self, Self::Ios)
+    }
 }
 
 /// Which monitor(s) a desktop session shares (X11, Hyprland, or Umbriel on Linux, or Windows).

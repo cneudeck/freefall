@@ -318,6 +318,10 @@ impl Backend {
         Ok(())
     }
 
+    pub(crate) fn mirror_window_open(&self) -> bool {
+        self.capture.mirror_window_open()
+    }
+
     pub(crate) async fn restore_display(&mut self) -> Result<()> {
         self.check_input()?;
         if let Input::Linux(linux) = &mut self.input {
