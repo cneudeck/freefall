@@ -5,6 +5,8 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
@@ -20,6 +22,7 @@ import io.github.colonelpanic8.freefall.auth.ChatGptSignIn
 import io.github.colonelpanic8.freefall.auth.SignInState
 import io.github.colonelpanic8.freefall.auth.SubscriptionAccess
 import io.github.colonelpanic8.freefall.control.PortalClient
+import io.github.colonelpanic8.freefall.control.PortalCommand
 import io.github.colonelpanic8.freefall.control.PortalHealth
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenPoint
@@ -46,18 +49,28 @@ import io.github.colonelpanic8.freefall.skydive.SkydiveSignaling
 import io.github.colonelpanic8.freefall.skydive.StartupBudget
 import io.github.colonelpanic8.freefall.skydive.VirtualPreviewFrame
 import io.github.colonelpanic8.freefall.skydive.overlay.overlayPermissionGranted
+import io.github.colonelpanic8.freefall.tv.LgTvControl
+import io.github.colonelpanic8.freefall.tv.LgTvDiscovery
+import io.github.colonelpanic8.freefall.tv.LgTvSetup
+import io.github.colonelpanic8.freefall.tv.LgTvStore
+import io.github.colonelpanic8.freefall.tv.PairedTv
+import io.github.colonelpanic8.freefall.tv.SsapClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import java.io.IOException
+import java.net.DatagramSocket
 
 enum class SessionMode {
     SCREEN_SHARE,
@@ -70,7 +83,11 @@ internal data class SessionProfile(
     val forceLiveMic: Boolean,
     val forceTts: Boolean,
     val headset: HeadsetRequest? = null,
-)
+    val tv: PairedTv? = null,
+) {
+    /** Shares something other than the phone's own screen, so Freefall can stay open or the phone can lock. */
+    val detached get() = virtualDisplay || tv != null
+}
 
 sealed interface AssistantLaunchResult {
     data class Started(
@@ -91,6 +108,7 @@ data class SessionUiState(
     val lifecycle: SessionLifecycle = SessionLifecycle.IDLE,
     val virtualDisplay: Boolean = false,
     val assistantMode: Boolean = false,
+    val tvName: String? = null,
     val phase: SessionPhase = SessionPhase.CONNECTING,
     val statusLine: String = "",
     val latestReply: String? = null,
@@ -102,6 +120,7 @@ data class SessionUiState(
     val errorBanner: String? = null,
     val micIssue: String? = null,
 ) {
+    val detached get() = virtualDisplay || tvName != null
     val active get() = lifecycle == SessionLifecycle.STARTING || lifecycle == SessionLifecycle.RUNNING
     val canInterrupt get() =
         lifecycle == SessionLifecycle.RUNNING &&
@@ -133,6 +152,7 @@ class FreefallController(
     private val app: Context,
     val settings: FreefallSettings,
     val accountStore: ChatGptAccountStore,
+    val tvStore: LgTvStore,
     val shizukuHost: ShizukuControlHost?,
     private val webRtcFactory: ScreenWebRtcFactory,
     val backgroundSince: StateFlow<Long?>,
@@ -141,6 +161,22 @@ class FreefallController(
     private val portalHttp by lazy { OkHttpClient() }
     private val signInHelper = ChatGptSignIn(save = accountStore::save)
     private var signInJob: Job? = null
+
+    val tvSetup =
+        LgTvSetup(
+            scope = scope,
+            store = tvStore,
+            search = { LgTvDiscovery(prepare = ::useLocalNetwork).search() },
+            pair = { tv, onWaiting ->
+                val client = SsapClient(tv.address, clientKey = null, certSha256 = null)
+                try {
+                    client.pair(tv, onWaiting)
+                } finally {
+                    withContext(NonCancellable + Dispatchers.IO) { client.close() }
+                }
+            },
+            onPaired = { settings.setTvTarget(it.id) },
+        )
 
     private val mutableSession = MutableStateFlow(SessionUiState())
     val sessionState: StateFlow<SessionUiState> = mutableSession.asStateFlow()
@@ -153,6 +189,7 @@ class FreefallController(
 
     val account: StateFlow<ChatGptAccount?> = accountStore.account
     val signInState: StateFlow<SignInState> = signInHelper.state
+    val selectedTv: PairedTv? get() = tvStore.find(settings.current.tvTarget)
     val virtualDisplaySupported: Boolean get() = shizukuHost != null && Build.VERSION.SDK_INT >= 33
 
     @Volatile private var current: SessionAttempt? = null
@@ -201,6 +238,12 @@ class FreefallController(
         signInJob?.cancel()
         signInJob = null
         signInHelper.reset()
+    }
+
+    fun forgetTv(id: String) {
+        if (activeProfile?.tv?.id == id) endSession()
+        if (settings.current.tvTarget == id) settings.setTvTarget(null)
+        tvStore.forget(id)
     }
 
     fun signOut() {
@@ -273,12 +316,14 @@ class FreefallController(
     ) {
         val clean = prompt?.trim().orEmpty()
         if (followUp(clean, returnToSharedApp)) return
+        val tv = selectedTv
         val profile =
             SessionProfile(
                 mode = SessionMode.SCREEN_SHARE,
-                virtualDisplay = settings.current.virtualDisplay && virtualDisplaySupported,
+                virtualDisplay = tv == null && settings.current.virtualDisplay && virtualDisplaySupported,
                 forceLiveMic = false,
                 forceTts = false,
+                tv = tv,
             )
         startSession(clean, profile, returnToSharedApp)
     }
@@ -312,7 +357,7 @@ class FreefallController(
         if (text.isNotBlank()) {
             attempt.agent?.sendFollowUp(text) ?: attempt.followUps.add(text)
         }
-        if (!attempt.profile.virtualDisplay) returnToSharedApp()
+        if (!attempt.profile.detached) returnToSharedApp()
         return true
     }
 
@@ -341,6 +386,7 @@ class FreefallController(
                 lifecycle = SessionLifecycle.STARTING,
                 virtualDisplay = profile.virtualDisplay,
                 assistantMode = assistantMode,
+                tvName = profile.tv?.name,
                 statusLine = "Starting Freefall…",
                 micMuted = !micWanted || !hasMicPermission(),
             )
@@ -381,7 +427,7 @@ class FreefallController(
                     if (attempt.muted) session.toggleMute()
                     attempt.followUps.forEach(agent::sendFollowUp)
                     attempt.followUps.clear()
-                    if (!profile.virtualDisplay) returnToSharedApp()
+                    if (!profile.detached) returnToSharedApp()
                     val result =
                         agent.run(cleanPrompt) { progress ->
                             if (owns(attempt)) {
@@ -561,15 +607,22 @@ class FreefallController(
                 (normEndX.coerceIn(0f, 1f) * (frame.screenWidth - 1)).toInt(),
                 (normEndY.coerceIn(0f, 1f) * (frame.screenHeight - 1)).toInt(),
             )
-        sendPreviewInput(ScreenPrimitives.swipe(start, end, 300))
+        val command =
+            if (current?.profile?.tv == null) {
+                ScreenPrimitives.swipe(start, end, 300)
+            } else {
+                ScreenPrimitives.scroll(start, wheelTicks(end.x - start.x), wheelTicks(end.y - start.y))
+            }
+        sendPreviewInput(command)
     }
 
-    fun sendVirtualGlobal(action: Int) = sendPreviewInput(ScreenPrimitives.global(action))
+    /** A finger moving up scrolls down the page, like a negative wheel delta. */
+    private fun wheelTicks(distance: Int) = (distance / PREVIEW_PIXELS_PER_TICK).coerceIn(-10, 10)
 
-    private fun sendPreviewInput(command: io.github.colonelpanic8.freefall.control.PortalCommand) {
+    fun sendPreviewInput(command: PortalCommand) {
         val attempt = current ?: return
         val session = attempt.session ?: return
-        if (!owns(attempt) || !attempt.profile.virtualDisplay || mutableVirtualPreview.value == null) return
+        if (!owns(attempt) || !attempt.profile.detached || mutableVirtualPreview.value == null) return
         scope.launch {
             try {
                 session.perform(command) { owns(attempt) && mutableVirtualPreview.value != null }
@@ -578,7 +631,8 @@ class FreefallController(
             } catch (error: Exception) {
                 if (owns(attempt)) {
                     Log.w(TAG, "Preview input failed: ${error.javaClass.simpleName}")
-                    Toast.makeText(app, "Could not control the virtual display.", Toast.LENGTH_SHORT).show()
+                    val screen = attempt.profile.tv?.name ?: "the virtual display"
+                    Toast.makeText(app, "Could not control $screen.", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -595,14 +649,15 @@ class FreefallController(
         return micWanted && hasMicPermission() && mutableSession.value.active
     }
 
-    fun wantsWakeLock(): Boolean = mutableSession.value.active && mutableSession.value.virtualDisplay
+    fun wantsWakeLock(): Boolean = mutableSession.value.active && mutableSession.value.detached
 
     fun notificationSnapshot(): NotificationSnapshot {
         val state = mutableSession.value
         val virtual = state.virtualDisplay
-        val paused = !virtual && backgroundSince.value == null
+        val paused = !state.detached && backgroundSince.value == null
         val suffix =
             when {
+                state.tvName != null -> state.tvName
                 state.assistantMode -> "Voice assistant"
                 virtual -> "Virtual display"
                 else -> "Freefall"
@@ -635,6 +690,10 @@ class FreefallController(
                 state.assistantMode -> {
                     state.latestReply
                         ?: state.statusLine.ifBlank { "Listening with virtual display and spoken replies." }
+                }
+
+                state.tvName != null -> {
+                    state.latestReply ?: state.statusLine.ifBlank { "Controlling ${state.tvName}." }
                 }
 
                 virtual -> {
@@ -691,8 +750,24 @@ class FreefallController(
         }
         val current = settings.current
         val virtual = profile.virtualDisplay
+        val tv = profile.tv
         val routes =
-            if (virtual) {
+            if (tv != null) {
+                val control =
+                    LgTvControl(SsapClient(tv.address, tv.clientKey, tv.certSha256), toasts = { settings.current.tvToasts })
+                listOf(
+                    ScreenRoute(
+                        name = tv.name,
+                        transport = control,
+                        capture = control::frame,
+                        detached = true,
+                        television = true,
+                        answer = control::toast,
+                        prepare = control::open,
+                        release = control::close,
+                    ),
+                )
+            } else if (virtual) {
                 val host = checkNotNull(shizukuHost)
                 val display = checkNotNull(attempt.display)
                 listOf(
@@ -703,7 +778,7 @@ class FreefallController(
                         report = { report("shizuku-virtual", it) },
                         capture = display::frame,
                         supportsPinch = true,
-                        virtualDisplay = true,
+                        detached = true,
                         prepare = display::open,
                         release = display::close,
                     ),
@@ -724,7 +799,7 @@ class FreefallController(
                 access = SubscriptionAccess(accountStore),
                 effort = current.effort,
                 replies =
-                    if (!virtual && overlayPermissionGranted(app)) {
+                    if (!profile.detached && overlayPermissionGranted(app)) {
                         SkydiveSignaling.Replies.OVERLAY
                     } else {
                         SkydiveSignaling.Replies.IN_APP
@@ -741,6 +816,7 @@ class FreefallController(
                     }
                 },
                 customInstructions = current.customInstructions,
+                television = tv != null,
             )
         return AndroidSkydiveSession(
             context = app,
@@ -786,6 +862,27 @@ class FreefallController(
                 }
             },
         )
+    }
+
+    /** Sends multicast over Wi-Fi or Ethernet even when a VPN or mobile data is the default network. */
+    private fun useLocalNetwork(socket: DatagramSocket) {
+        val connectivity = app.getSystemService(ConnectivityManager::class.java) ?: return
+
+        @Suppress("DEPRECATION") // There is no synchronous replacement for listing networks.
+        val local =
+            connectivity.allNetworks.firstOrNull { network ->
+                val capabilities = connectivity.getNetworkCapabilities(network) ?: return@firstOrNull false
+                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    (
+                        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    )
+            } ?: return
+        try {
+            local.bindSocket(socket)
+        } catch (error: IOException) {
+            Log.w(TAG, "Searching for TVs on the default network", error)
+        }
     }
 
     private fun portalClient() =
@@ -838,6 +935,7 @@ class FreefallController(
 
     private companion object {
         const val TAG = "FreefallController"
+        const val PREVIEW_PIXELS_PER_TICK = 60
         const val LOCKED_SETUP = "Unlock your phone and enable Allow use while locked in Freefall’s Voice assistant settings."
     }
 }

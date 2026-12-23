@@ -55,6 +55,19 @@ class SkydiveCommandsTest {
     }
 
     @Test
+    fun `a TV gets wheel ticks and remote buttons instead of touch gestures`() {
+        val tv = SkydiveCommands(SkydiveDisplay(960, 544, 1920, 1080), television = true)
+
+        fun input(body: String) = (tv.parse(Json.parseToJsonElement(body).jsonObject) as ScreenCommand.Input).command
+
+        tv.parse(Json.parseToJsonElement("""{"type":"computer.move","x":480,"y":272}""").jsonObject)
+        assertEquals(ScreenPrimitives.scroll(ScreenPoint(960, 540), 0, -3), input("""{"type":"computer.scroll","dy":-120}"""))
+        assertEquals(ScreenPrimitives.global(ScreenPrimitives.GLOBAL_BACK), input("""{"type":"computer.click","button":"right"}"""))
+        assertEquals(ScreenPrimitives.remote("VOLUMEDOWN"), input("""{"type":"computer.press","key":"volume_down"}"""))
+        assertEquals(ScreenPrimitives.key(20), input("""{"type":"computer.press","key":"down"}"""))
+    }
+
+    @Test
     fun `a negative wheel delta moves down the page with an upward swipe`() {
         parse("""{"type":"computer.move","x":320,"y":1100}""")
         assertEquals(

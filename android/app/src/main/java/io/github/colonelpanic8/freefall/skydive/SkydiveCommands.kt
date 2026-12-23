@@ -14,6 +14,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sign
 import kotlin.math.sqrt
 
 internal sealed interface ScreenCommand {
@@ -44,12 +45,13 @@ internal sealed interface ScreenCommand {
 }
 
 /**
- * Translate desktop Skydive commands in transmitted video pixels into Android screen primitives.
+ * Translate desktop Skydive commands in transmitted video pixels into Android or TV screen primitives.
  * An [IllegalArgumentException] rejects one command and leaves the session running.
  */
 internal class SkydiveCommands(
     private val display: SkydiveDisplay,
     private val supportsPinch: Boolean = false,
+    private val television: Boolean = false,
 ) {
     private val ink = SkydiveInkDecoder(display)
     private var cursor = ScreenPoint(display.width / 2, display.height / 2)
@@ -107,6 +109,7 @@ internal class SkydiveCommands(
 
                         "right" -> {
                             require(count == 1)
+                            if (television) return key("back")
                             ScreenCommand.Input(
                                 ScreenPrimitives.swipe(point, point, ScreenPrimitives.LONG_PRESS_MS),
                                 "Long press",
@@ -159,6 +162,9 @@ internal class SkydiveCommands(
                     val dx = (this["dx"] ?: this["delta_x"])?.number() ?: 0.0
                     val dy = (this["dy"] ?: this["delta_y"] ?: this["y"])?.number() ?: 0.0
                     require(dx != 0.0 || dy != 0.0)
+                    if (television) {
+                        return ScreenCommand.Input(ScreenPrimitives.scroll(screen(cursor), wheel(dx), wheel(dy)), "Scroll")
+                    }
                     val (sx, ex) = scroll(x, dx, display.width)
                     val (sy, ey) = scroll(y, dy, display.height)
                     val startPoint = screen(ScreenPoint(sx, sy))
@@ -426,7 +432,12 @@ internal class SkydiveCommands(
         return ScreenCommand.Input(swipe, "Drag", visual = InputVisual.Swipe(startScreen, endScreen, 350))
     }
 
+    private fun wheel(delta: Double) = if (delta == 0.0) 0 else delta.sign.toInt() * (abs(delta) / 40).roundToInt().coerceIn(1, 10)
+
     private fun key(name: String): ScreenCommand.Input {
+        if (television) {
+            REMOTE_BUTTONS[name.lowercase()]?.let { return ScreenCommand.Input(ScreenPrimitives.remote(it), "Remote $it") }
+        }
         val (action, detail) =
             when (name.lowercase()) {
                 "return", "enter" -> ScreenPrimitives.key(ScreenPrimitives.KEYCODE_ENTER) to "Enter"
@@ -516,6 +527,27 @@ internal class SkydiveCommands(
     private companion object {
         const val INNER_SPAN_FRACTION = 0.14
         val SQRT_HALF = sqrt(0.5)
+        val REMOTE_BUTTONS =
+            mapOf(
+                "volume_up" to "VOLUMEUP",
+                "volumeup" to "VOLUMEUP",
+                "volume_down" to "VOLUMEDOWN",
+                "volumedown" to "VOLUMEDOWN",
+                "mute" to "MUTE",
+                "volume_mute" to "MUTE",
+                "play" to "PLAY",
+                "pause" to "PAUSE",
+                "stop" to "STOP",
+                "rewind" to "REWIND",
+                "fastforward" to "FASTFORWARD",
+                "menu" to "MENU",
+                "settings" to "MENU",
+                "info" to "INFO",
+                "pageup" to "CHANNELUP",
+                "page_up" to "CHANNELUP",
+                "pagedown" to "CHANNELDOWN",
+                "page_down" to "CHANNELDOWN",
+            )
         val OTHER_BUTTONS = setOf("right", "middle")
         val CHORDED = setOf("computer.drag", "computer.scroll", "computer.text", "computer.press", "computer.hotkey")
     }

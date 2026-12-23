@@ -10,7 +10,7 @@ data class ScreenPoint(
     val y: Int,
 )
 
-/** One screen control primitive command (shared wire shape between Shizuku helper and Portal HTTP). */
+/** One screen control primitive command (shared by the Shizuku helper, Portal HTTP and LG TVs). */
 data class PortalCommand(
     val method: String,
     val params: JsonObject,
@@ -24,6 +24,9 @@ object ScreenPrimitives {
     const val GLOBAL_BACK = 1
     const val GLOBAL_HOME = 2
     const val GLOBAL_NOTIFICATIONS = 4
+
+    /** Television only. Phones scroll with a swipe and have no remote. */
+    const val REMOTE_BUTTON = "remote"
 
     fun tap(point: ScreenPoint) =
         PortalCommand(
@@ -72,6 +75,22 @@ object ScreenPrimitives {
         },
         gestureMs = durationMs.toLong(),
     )
+
+    fun scroll(
+        at: ScreenPoint,
+        dx: Int,
+        dy: Int,
+    ) = PortalCommand(
+        "scroll",
+        buildJsonObject {
+            put("x", at.x)
+            put("y", at.y)
+            put("dx", dx)
+            put("dy", dy)
+        },
+    )
+
+    fun remote(name: String) = PortalCommand(REMOTE_BUTTON, buildJsonObject { put("name", name) })
 
     fun global(id: Int) = PortalCommand("global", buildJsonObject { put("action", id) })
 

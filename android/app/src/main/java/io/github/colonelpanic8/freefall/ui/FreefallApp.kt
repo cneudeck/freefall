@@ -83,6 +83,7 @@ import androidx.core.net.toUri
 import io.github.colonelpanic8.freefall.SessionUiState
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.auth.SignInState
+import io.github.colonelpanic8.freefall.control.PortalCommand
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenPrimitives
 import io.github.colonelpanic8.freefall.control.ScreenRouteStatus
@@ -93,6 +94,8 @@ import io.github.colonelpanic8.freefall.data.ThemeMode
 import io.github.colonelpanic8.freefall.data.TtsMode
 import io.github.colonelpanic8.freefall.skydive.SessionPhase
 import io.github.colonelpanic8.freefall.skydive.VirtualPreviewFrame
+import io.github.colonelpanic8.freefall.tv.PairedTv
+import io.github.colonelpanic8.freefall.tv.TvSetupState
 import kotlin.math.hypot
 
 @Composable
@@ -134,7 +137,7 @@ internal fun FreefallApp(
     onAssistantRetriggerInterruptChange: (Boolean) -> Unit,
     onVirtualTap: (Float, Float) -> Unit,
     onVirtualSwipe: (Float, Float, Float, Float) -> Unit,
-    onVirtualGlobal: (Int) -> Unit,
+    onPreviewInput: (PortalCommand) -> Unit,
     onFloatingPillChange: (Boolean) -> Unit,
     onRestModeChange: (OverlayRestMode) -> Unit,
     onTapFeedbackChange: (Boolean) -> Unit,
@@ -148,10 +151,14 @@ internal fun FreefallApp(
     onInterrupt: () -> Unit,
     onEndSession: () -> Unit,
     onDismissError: () -> Unit,
+    tvs: List<PairedTv>,
+    tvSetup: TvSetupState,
+    tvActions: TvActions,
 ) {
     var draft by rememberSaveable { mutableStateOf("") }
     val signedIn = account != null
-    val ready = signedIn && screenControl.ready
+    val tv = tvs.firstOrNull { it.id == settings.tvTarget }
+    val ready = signedIn && (tv != null || screenControl.ready)
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -188,13 +195,15 @@ internal fun FreefallApp(
                         val duplicatedByCard =
                             !session.active &&
                                 account != null &&
+                                tv == null &&
                                 !screenControl.ready &&
                                 error == shizukuRoute?.detail
                         if (!duplicatedByCard) {
                             val shizukuIssue =
                                 shizukuRoute?.health == ScreenRouteStatus.Health.ERROR ||
                                     screenControl.shizukuAccess == ShizukuControlHost.SERVER_STOPPED
-                            val showShizukuRecovery = !session.active && shizukuSupported && screenControl.ready && shizukuIssue
+                            val showShizukuRecovery =
+                                tv == null && !session.active && shizukuSupported && screenControl.ready && shizukuIssue
                             ErrorBanner(
                                 message = error,
                                 onDismiss = onDismissError,
@@ -210,7 +219,7 @@ internal fun FreefallApp(
                             virtualPreview = virtualPreview,
                             onVirtualTap = onVirtualTap,
                             onVirtualSwipe = onVirtualSwipe,
-                            onVirtualGlobal = onVirtualGlobal,
+                            onPreviewInput = onPreviewInput,
                         )
                     } else {
                         ReadyAndSetupContent(
@@ -231,6 +240,10 @@ internal fun FreefallApp(
                             onOpenSettings = onOpenSettings,
                             onLiveMicChange = onLiveMicChange,
                             onPickSuggestion = { draft = it },
+                            tvs = tvs,
+                            tv = tv,
+                            tvSetup = tvSetup,
+                            tvActions = tvActions,
                         )
                     }
                 }
@@ -256,7 +269,7 @@ internal fun FreefallApp(
                                 LeadGlyph(LeadGlyphKind.SQUARE, Color.White)
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = if (canInterrupt && !session.virtualDisplay) "End" else "End Freefall",
+                                    text = if (canInterrupt && !session.detached) "End" else "End Freefall",
                                     style = MaterialTheme.typography.labelLarge,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -277,7 +290,7 @@ internal fun FreefallApp(
                                     )
                                 }
                             }
-                            if (!session.virtualDisplay) {
+                            if (!session.detached) {
                                 Button(
                                     onClick = onResume,
                                     modifier = Modifier.weight(1f).heightIn(min = 52.dp),
@@ -304,14 +317,14 @@ internal fun FreefallApp(
                                         LeadGlyph(LeadGlyphKind.FILLED, MaterialTheme.colorScheme.onPrimary)
                                         Spacer(Modifier.width(8.dp))
                                         Text(
-                                            text = if (virtualDisplaySupported) "Share screen" else "Start listening",
+                                            text = if (tv == null && virtualDisplaySupported) "Share screen" else "Start listening",
                                             style = MaterialTheme.typography.labelLarge,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
-                                if (virtualDisplaySupported) {
+                                if (tv == null && virtualDisplaySupported) {
                                     OutlinedButton(
                                         onClick = if (screenControl.shizukuReady) onStartVoiceAssistant else onRequestShizuku,
                                         modifier = Modifier.weight(1f).heightIn(min = 52.dp),
@@ -391,6 +404,9 @@ internal fun FreefallApp(
             onClearOnStopChange = onClearOnStopChange,
             onThemeModeChange = onThemeModeChange,
             onSignOut = onSignOut,
+            tvs = tvs,
+            tvSetup = tvSetup,
+            tvActions = tvActions,
         )
     }
 }
@@ -416,7 +432,7 @@ private fun FreefallTopBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (session.active) {
-                val activeVirtual = session.virtualDisplay && session.phase != SessionPhase.CONNECTING
+                val activeVirtual = session.detached && session.phase != SessionPhase.CONNECTING
                 Surface(
                     shape = CircleShape,
                     color =
@@ -442,7 +458,8 @@ private fun FreefallTopBar(
                                     session.phase == SessionPhase.CONNECTING -> "Connecting"
                                     session.speaking -> "Speaking"
                                     session.assistantMode -> "Assistant"
-                                    session.virtualDisplay -> "Virtual"
+                                    session.tvName != null -> "TV"
+                                    session.detached -> "Virtual"
                                     else -> "Paused"
                                 },
                             style = MaterialTheme.typography.labelMedium,
@@ -489,6 +506,10 @@ private fun ReadyAndSetupContent(
     onOpenSettings: () -> Unit,
     onLiveMicChange: (Boolean) -> Unit,
     onPickSuggestion: (String) -> Unit,
+    tvs: List<PairedTv>,
+    tv: PairedTv?,
+    tvSetup: TvSetupState,
+    tvActions: TvActions,
 ) {
     val context = LocalContext.current
     val extra = LocalFreefallColors.current
@@ -506,23 +527,27 @@ private fun ReadyAndSetupContent(
             accent = if (account != null) colors.primary else extra.amber,
             onClick = { if (account == null) onStartSignIn() else onOpenSettings() },
         )
-        StatusChip(
-            label = screenControl.activeRoute?.label ?: "Screen control",
-            active = screenControl.ready,
-            accent = if (screenControl.ready) colors.primary else extra.amber,
-            onClick = {
-                if (!screenControl.ready && shizukuSupported) onRequestShizuku() else onOpenSettings()
-            },
-        )
-        StatusChip(
-            label = if (canDrawOverlay) "Overlay on" else "Overlay off",
-            active = canDrawOverlay,
-            accent = if (canDrawOverlay) colors.primary else colors.onSurfaceVariant,
-            onClick = {
-                if (!canDrawOverlay && Build.VERSION.SDK_INT >= 26) context.openOverlayPermissionSettings() else onOpenSettings()
-            },
-        )
-        if (virtualDisplaySupported && settings.virtualDisplay) {
+        if (tv == null) {
+            StatusChip(
+                label = screenControl.activeRoute?.label ?: "Screen control",
+                active = screenControl.ready,
+                accent = if (screenControl.ready) colors.primary else extra.amber,
+                onClick = {
+                    if (!screenControl.ready && shizukuSupported) onRequestShizuku() else onOpenSettings()
+                },
+            )
+        }
+        if (tv == null) {
+            StatusChip(
+                label = if (canDrawOverlay) "Overlay on" else "Overlay off",
+                active = canDrawOverlay,
+                accent = if (canDrawOverlay) colors.primary else colors.onSurfaceVariant,
+                onClick = {
+                    if (!canDrawOverlay && Build.VERSION.SDK_INT >= 26) context.openOverlayPermissionSettings() else onOpenSettings()
+                },
+            )
+        }
+        if (tv == null && virtualDisplaySupported && settings.virtualDisplay) {
             StatusChip(
                 label = "Virtual display",
                 active = true,
@@ -532,6 +557,8 @@ private fun ReadyAndSetupContent(
         }
     }
 
+    TargetPicker(tvs = tvs, tv = tv, setup = tvSetup, actions = tvActions)
+
     // Account sign-in flow when not signed in
     if (account == null) {
         SignInCard(
@@ -539,7 +566,7 @@ private fun ReadyAndSetupContent(
             onStartSignIn = onStartSignIn,
             onCancelSignIn = onCancelSignIn,
         )
-    } else if (!screenControl.ready) {
+    } else if (tv == null && !screenControl.ready) {
         val shizukuRoute = screenControl.routes.firstOrNull { it.id == "shizuku" }
         val shizukuErrored = shizukuSupported && shizukuRoute?.health == ScreenRouteStatus.Health.ERROR
         val shizukuStopped = shizukuSupported && screenControl.shizukuAccess == ShizukuControlHost.SERVER_STOPPED
@@ -626,13 +653,18 @@ private fun ReadyAndSetupContent(
                 Column(Modifier.weight(1f)) {
                     Text("Live microphone", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        if (settings.liveMic) "Speak requests over any app" else "Type or dictate requests",
+                        when {
+                            !settings.liveMic -> "Type or dictate requests"
+                            tv != null -> "Speak requests, even with the phone locked"
+                            else -> "Speak requests over any app"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.onSurfaceVariant,
                     )
                 }
                 Switch(checked = settings.liveMic, onCheckedChange = null)
             }
+            if (tv != null) return@Column
             HorizontalDivider(Modifier.padding(vertical = 10.dp), color = colors.outlineVariant)
             Row(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
@@ -671,12 +703,18 @@ private fun ReadyAndSetupContent(
         }
     }
 
-    if (account != null && screenControl.ready) {
+    if (account != null && (tv != null || screenControl.ready)) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listOf("Explain this screen", "Open Clock", "Point out Wi-Fi settings").forEach { sample ->
+            val samples =
+                if (tv != null) {
+                    listOf("Open YouTube", "What’s on screen?", "Turn the volume down")
+                } else {
+                    listOf("Explain this screen", "Open Clock", "Point out Wi-Fi settings")
+                }
+            samples.forEach { sample ->
                 Surface(
                     onClick = { onPickSuggestion(sample) },
                     shape = CircleShape,
@@ -832,7 +870,7 @@ private fun ActiveSessionContent(
     virtualPreview: VirtualPreviewFrame?,
     onVirtualTap: (Float, Float) -> Unit,
     onVirtualSwipe: (Float, Float, Float, Float) -> Unit,
-    onVirtualGlobal: (Int) -> Unit,
+    onPreviewInput: (PortalCommand) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     BorderedCard {
@@ -847,7 +885,8 @@ private fun ActiveSessionContent(
                         session.micIssue != null -> "Microphone unavailable"
                         session.speaking -> if (session.assistantMode) "Voice assistant speaking" else "Speaking…"
                         session.assistantMode -> "Voice assistant active"
-                        session.virtualDisplay -> "Virtual display active"
+                        session.tvName != null -> "Controlling ${session.tvName}"
+                        session.detached -> "Virtual display active"
                         else -> "Sharing paused"
                     },
                 style = MaterialTheme.typography.headlineSmall,
@@ -869,7 +908,11 @@ private fun ActiveSessionContent(
                             }
                         }
 
-                        session.virtualDisplay -> {
+                        session.tvName != null -> {
+                            session.statusLine.ifBlank { "You can lock the phone or switch apps. Tap the picture to click on the TV." }
+                        }
+
+                        session.detached -> {
                             session.statusLine.ifBlank {
                                 "Skydive is operating an offscreen virtual display with your apps. You can stay here or switch apps."
                             }
@@ -885,14 +928,23 @@ private fun ActiveSessionContent(
         }
     }
 
-    if (session.virtualDisplay) {
+    if (session.detached) {
         VirtualDisplayPreviewCard(
             preview = virtualPreview,
+            title = session.tvName ?: "Virtual display",
+            buttons =
+                listOf(
+                    "Back" to ScreenPrimitives.global(ScreenPrimitives.GLOBAL_BACK),
+                    "Home" to ScreenPrimitives.global(ScreenPrimitives.GLOBAL_HOME),
+                    if (session.tvName != null) {
+                        "OK" to ScreenPrimitives.key(ScreenPrimitives.KEYCODE_ENTER)
+                    } else {
+                        "Notifs" to ScreenPrimitives.global(ScreenPrimitives.GLOBAL_NOTIFICATIONS)
+                    },
+                ),
             onTap = onVirtualTap,
             onSwipe = onVirtualSwipe,
-            onBack = { onVirtualGlobal(ScreenPrimitives.GLOBAL_BACK) },
-            onHome = { onVirtualGlobal(ScreenPrimitives.GLOBAL_HOME) },
-            onNotifications = { onVirtualGlobal(ScreenPrimitives.GLOBAL_NOTIFICATIONS) },
+            onButton = onPreviewInput,
         )
     }
 
@@ -910,7 +962,7 @@ private fun ActiveSessionContent(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "PHONE ACTIONS (${session.steps.size})",
+                        text = "${if (session.tvName != null) "TV" else "PHONE"} ACTIONS (${session.steps.size})",
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant,
                     )
@@ -1116,11 +1168,11 @@ private fun ComposerBar(
 @Composable
 private fun VirtualDisplayPreviewCard(
     preview: VirtualPreviewFrame?,
+    title: String,
+    buttons: List<Pair<String, PortalCommand>>,
     onTap: (Float, Float) -> Unit,
     onSwipe: (Float, Float, Float, Float) -> Unit,
-    onBack: () -> Unit,
-    onHome: () -> Unit,
-    onNotifications: () -> Unit,
+    onButton: (PortalCommand) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -1137,7 +1189,7 @@ private fun VirtualDisplayPreviewCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "VIRTUAL DISPLAY",
+                    text = title.uppercase(),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.primary,
                 )
@@ -1159,26 +1211,14 @@ private fun VirtualDisplayPreviewCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedButton(
-                        onClick = onBack,
-                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                        border = BorderStroke(1.dp, colors.outlineVariant),
-                    ) {
-                        Text("Back", style = MaterialTheme.typography.labelLarge)
-                    }
-                    OutlinedButton(
-                        onClick = onHome,
-                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                        border = BorderStroke(1.dp, colors.outlineVariant),
-                    ) {
-                        Text("Home", style = MaterialTheme.typography.labelLarge)
-                    }
-                    OutlinedButton(
-                        onClick = onNotifications,
-                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                        border = BorderStroke(1.dp, colors.outlineVariant),
-                    ) {
-                        Text("Notifs", style = MaterialTheme.typography.labelLarge)
+                    buttons.forEach { (label, command) ->
+                        OutlinedButton(
+                            onClick = { onButton(command) },
+                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                        ) {
+                            Text(label, style = MaterialTheme.typography.labelLarge)
+                        }
                     }
                 }
             } else {
@@ -1189,7 +1229,7 @@ private fun VirtualDisplayPreviewCard(
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     Text(
-                        text = "Waiting for virtual display frame…",
+                        text = "Waiting for the picture…",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.onSurfaceVariant,
                     )
@@ -1232,26 +1272,14 @@ private fun VirtualDisplayPreviewCard(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedButton(
-                            onClick = onBack,
-                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                            border = BorderStroke(1.dp, colors.outlineVariant),
-                        ) {
-                            Text("Back")
-                        }
-                        OutlinedButton(
-                            onClick = onHome,
-                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                            border = BorderStroke(1.dp, colors.outlineVariant),
-                        ) {
-                            Text("Home")
-                        }
-                        OutlinedButton(
-                            onClick = onNotifications,
-                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                            border = BorderStroke(1.dp, colors.outlineVariant),
-                        ) {
-                            Text("Notifs")
+                        buttons.forEach { (label, command) ->
+                            OutlinedButton(
+                                onClick = { onButton(command) },
+                                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                                border = BorderStroke(1.dp, colors.outlineVariant),
+                            ) {
+                                Text(label)
+                            }
                         }
                         Button(
                             onClick = { expanded = false },
@@ -1278,7 +1306,7 @@ private fun VirtualDisplayViewport(
     val shape = RoundedCornerShape(10.dp)
     Image(
         bitmap = imageBitmap,
-        contentDescription = "Live virtual display preview",
+        contentDescription = "Live preview",
         contentScale = ContentScale.FillBounds,
         modifier =
             modifier

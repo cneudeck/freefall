@@ -171,7 +171,7 @@ The native Kotlin/Compose Android app ([`android/`](android/)) runs directly on 
 | **Android** *(on-device app, [`android/`](android/))* | Shizuku `UserService` (~100 ms) or Portal fallback (~400 ms) | Two-window native overlay: click-through ink, leader callouts & tap ripples + draggable HUD pill & controls card | Shizuku `UiAutomation` / Portal touch, swipe, typing & nav keys | Native Android WebRTC (`microphone` FGS) + dictation |
 | **Android** *(PC via ADB)* | `adb exec-out screencap` (540×1200 portrait) | Not available | `adb shell input` (taps, swipes, ASCII text, nav keys) | — |
 | **iPhone** *(via WebDriverAgent, experimental)* | WebDriverAgent MJPEG or `/screenshot` (540×1170 portrait) | Live phone window on your computer, or text only | WebDriverAgent taps, swipes, typing & Home/volume buttons | — |
-| **LG webOS TV** *(via local SSAP)* | Built-in `ssap://tv/executeOneShot` (960×540 landscape, no root) or optional MJPEG | Floating 16:9 live TV mirror window on your computer + optional native TV toast replies | Calibrated Magic Remote pointer, D-pad, Home/Back/media keys & IME typing | — |
+| **LG webOS TV** *(via local SSAP)* | Built-in `ssap://tv/executeOneShot` (960×540 landscape, no root) or optional MJPEG | Floating 16:9 live TV mirror window on your computer + optional native TV toast replies | Calibrated Magic Remote pointer, D-pad, Home/Back/media keys & IME typing | Desktop, or phone microphone in the Android app |
 | **Sandbox** *(default)* | Built-in synthetic two-button desktop (pure Rust) | Rendered directly into the sandbox stream | Virtual pointer, keyboard, and buttons | Optional |
 
 <details>
@@ -325,6 +325,8 @@ Windows releases statically link the MSVC runtime (`+crt-static`), so no separat
 - Sign in with ChatGPT device-code login, grant **Shizuku** (or configure local Portal), and allow **Display over other apps**.
 
 **Settings → Custom instructions** saves workflows, preferences or a reply language and sends them to Skydive at the start of every session: screen sharing, virtual display and voice assistant. Edits apply from the next session. The text is stored unencrypted in app settings and included in Android backups, so keep passwords out of it.
+
+**LG TV** lets Freefall control an LG webOS TV on the same network instead of the phone. Tap **LG TV…** on the start screen, choose the TV and accept the prompt it shows. After that, pick **This phone** or the TV before you start. The session keeps running while the phone is locked, and Freefall shows a live preview you can tap, scroll and navigate. Replies also appear on the TV unless you turn off **Settings → LG TV → Show replies on the TV**. Drawings cannot be shown on the TV, and some video apps capture as black. Neither Shizuku nor the overlay permission is needed. Android 17 and later asks for access to nearby devices. The voice assistant always controls the phone.
 
 #### Voice assistant on Android
 

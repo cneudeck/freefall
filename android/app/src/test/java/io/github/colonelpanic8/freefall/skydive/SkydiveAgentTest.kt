@@ -61,6 +61,19 @@ class SkydiveAgentTest {
         }
 
     @Test
+    fun `text the screen refuses fails one command and leaves the session running`() =
+        runTest {
+            peer.execute = { if (peer.inputs.size == 1) throw SkydiveRejected("no text field is focused") }
+            peer.batch(ready("type", """"type":"computer.text","text":"hello""""))
+            peer.batch(tap)
+            peer.batch(done)
+            val result = agent.run("Type a search") {}
+            assertEquals(SessionOutcome.COMPLETED, result.outcome)
+            assertEquals(listOf("failed", "succeeded", "succeeded"), peer.statuses())
+            assertEquals(1, agent.effects)
+        }
+
+    @Test
     fun `separate taps without capture timestamps need a post-input frame`() =
         runTest {
             peer.execute = { peer.frameAfterInput = false }

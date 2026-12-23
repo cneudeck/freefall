@@ -43,6 +43,9 @@ data class SettingsSnapshot(
     val showInk: Boolean = true,
     val clearOnStop: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    /** ID of the paired TV to control, or null for this phone. */
+    val tvTarget: String? = null,
+    val tvToasts: Boolean = true,
 )
 
 class FreefallSettings(
@@ -161,6 +164,16 @@ class FreefallSettings(
         mutable.value = mutable.value.copy(themeMode = mode)
     }
 
+    fun setTvTarget(id: String?) {
+        prefs.edit { if (id == null) remove(KEY_TV_TARGET) else putString(KEY_TV_TARGET, id) }
+        mutable.value = mutable.value.copy(tvTarget = id)
+    }
+
+    fun setTvToasts(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_TV_TOASTS, enabled) }
+        mutable.value = mutable.value.copy(tvToasts = enabled)
+    }
+
     /** Per-orientation HUD pill anchor stored as UI state, not portable config. */
     fun loadHudPosition(landscape: Boolean): Pair<Boolean, Float>? {
         val prefix = if (landscape) "hud_land_" else "hud_port_"
@@ -219,6 +232,8 @@ class FreefallSettings(
             showInk = prefs.getBoolean(KEY_SHOW_INK, true),
             clearOnStop = prefs.getBoolean(KEY_CLEAR_ON_STOP, true),
             themeMode = theme,
+            tvTarget = prefs.getString(KEY_TV_TARGET, null),
+            tvToasts = prefs.getBoolean(KEY_TV_TOASTS, true),
         )
     }
 
@@ -242,6 +257,8 @@ class FreefallSettings(
         private const val KEY_SHOW_INK = "show_ink"
         private const val KEY_CLEAR_ON_STOP = "clear_on_stop"
         private const val KEY_THEME = "theme"
+        private const val KEY_TV_TARGET = "tv_target"
+        private const val KEY_TV_TOASTS = "tv_toasts"
         private const val SECRET_PORTAL_TOKEN = "portal.token"
     }
 }

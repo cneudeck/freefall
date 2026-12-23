@@ -56,6 +56,9 @@ interface SkydiveSession {
     /** Whether the active control route supports local @ff pinch-to-zoom gestures. */
     val supportsPinch: Boolean get() = false
 
+    /** Whether this session controls a TV, which has a pointer and remote buttons instead of touch. */
+    val television: Boolean get() = false
+
     /** Why the user cannot be heard, or null while the microphone is streaming. */
     val microphoneProblem: String? get() = "This session has no microphone."
 
@@ -73,6 +76,9 @@ interface SkydiveSession {
 
     /** Latest full reply text for the overlay HUD pill peek card. */
     suspend fun showReply(text: String?) {}
+
+    /** A direct answer to the user, as opposed to a progress label. */
+    suspend fun showAnswer(text: String) {}
 
     /** Brief local notice shown over the target app when a session stops unexpectedly. */
     suspend fun showStopReason(reason: String) {}
