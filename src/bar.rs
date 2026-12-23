@@ -68,12 +68,15 @@ pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
 const BAR_WIDTH_COMPACT: f32 = 360.0;
-const BAR_HEIGHT_INITIAL: f32 = 48.0;
-const PANEL_RADIUS: u8 = 22;
-const PILL_RADIUS: u8 = 24;
+// One 32 px row plus 9 px of padding and outline above and below. Opening at the size the content needs
+// avoids a first resize, which Wayland can discard before the window's first configure.
+const BAR_HEIGHT_INITIAL: f32 = 50.0;
+// Half the collapsed height, so the pill has fully rounded ends. The expanded panel keeps the
+// same corners.
+const BAR_RADIUS: u8 = 25;
 const SUBTAB_HEIGHT: f32 = 28.0;
 const RESIZE_RETRY_DELAY: Duration = Duration::from_millis(200);
-const MAX_RESIZE_RETRIES: u8 = 5;
+const MAX_RESIZE_RETRIES: u8 = 20;
 const MAX_DISCLOSURE_ANIMATION_SECS: f32 = 0.15;
 
 fn prompt_id() -> egui::Id {
@@ -4209,7 +4212,8 @@ struct BarApp {
     requested_size: Vec2,
     requested_at: Instant,
     resize_retries: u8,
-    prompt_open: bool,
+    /// The wrong size the window last had; a different one restarts the retries.
+    refused_size: Vec2,
     keep_prompt_focus: bool,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
@@ -4272,7 +4276,7 @@ impl BarApp {
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             requested_at: Instant::now(),
             resize_retries: 0,
-            prompt_open: false,
+            refused_size: Vec2::ZERO,
             keep_prompt_focus: false,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
@@ -4815,11 +4819,7 @@ impl BarApp {
                     }
                 }
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let input = self.prompt_field(ui, "Ask Skydive…", false);
-                // egui keeps widget focus after the window loses it.
-                let window_focused = ui.input(|i| i.focused);
-                self.prompt_open =
-                    !self.state.prompt_draft.is_empty() || (input.has_focus() && window_focused);
+                self.prompt_field(ui, "Ask Skydive…", false);
             });
         });
         if self.state.pending_confirm.is_some() {
@@ -7731,8 +7731,7 @@ impl BarApp {
     fn target_bar_width(&self) -> f32 {
         if self.state.expanded {
             expanded_bar_width(self.state.base_opts.mode)
-        } else if self.prompt_open
-            || self.state.pending_confirm.is_some()
+        } else if self.state.pending_confirm.is_some()
             || self
                 .state
                 .planner_status
@@ -7777,16 +7776,25 @@ impl BarApp {
         if (size - self.requested_size).abs().max_elem() < 0.5 {
             // The compositor sometimes drops a resize, which leaves the expanded controls
             // squeezed into the collapsed window. Ask again while the real size disagrees.
-            let actual = ctx.input(|i| i.viewport().inner_rect.map(|rect| rect.size()));
-            let mismatched = actual.is_some_and(|actual| (actual - size).abs().max_elem() > 2.0);
+            // `viewport().inner_rect` is always empty on Wayland; the drawable area is not.
+            let actual = ctx.input(|i| i.viewport_rect().size());
+            let mismatched = (actual - size).abs().max_elem() > 1.0;
+            let elapsed = now.saturating_duration_since(self.requested_at);
             if !mismatched {
-                self.resize_retries = 0;
+                // winit applies a Wayland resize locally before the compositor can override it,
+                // so only a size that has held ends the retries.
+                if elapsed >= RESIZE_RETRY_DELAY {
+                    self.resize_retries = 0;
+                }
                 return;
+            }
+            if (actual - self.refused_size).abs().max_elem() > 1.0 {
+                self.refused_size = actual;
+                self.resize_retries = 0;
             }
             if self.resize_retries >= MAX_RESIZE_RETRIES {
                 return;
             }
-            let elapsed = now.saturating_duration_since(self.requested_at);
             if elapsed < RESIZE_RETRY_DELAY {
                 ctx.request_repaint_after(RESIZE_RETRY_DELAY.saturating_sub(elapsed));
                 return;
@@ -7800,6 +7808,8 @@ impl BarApp {
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        // Come back to check that the window took the size.
+        ctx.request_repaint_after(RESIZE_RETRY_DELAY);
     }
 }
 
@@ -8185,17 +8195,18 @@ fn button_raw(
                 .color(tint.text)
                 .paint_at(ui, egui::Rect::from_center_size(center, Vec2::splat(13.0))),
             Lead::Power => {
-                // An open ring with a bar through the gap: the standard power symbol.
+                // An open ring with a bar through the gap: the standard power symbol. The gap
+                // makes it look low, so it sits a pixel above the geometric centre.
                 let stroke = Stroke::new(1.6, tint.text);
                 let ring: Vec<Pos2> = (0..=20)
                     .map(|i| {
                         let angle = (-55.0 + 290.0 * i as f32 / 20.0).to_radians();
-                        center + Vec2::new(5.2 * angle.cos(), 0.6 + 5.2 * angle.sin())
+                        center + Vec2::new(5.2 * angle.cos(), 5.2 * angle.sin() - 0.4)
                     })
                     .collect();
                 painter.add(egui::Shape::line(ring, stroke));
                 painter.line_segment(
-                    [center + Vec2::new(0.0, -6.2), center + Vec2::new(0.0, -0.4)],
+                    [center + Vec2::new(0.0, -7.2), center + Vec2::new(0.0, -1.4)],
                     stroke,
                 );
             }
@@ -8838,10 +8849,6 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
     });
 }
 
-fn panel_radius(expanded: bool) -> u8 {
-    if expanded { PANEL_RADIUS } else { PILL_RADIUS }
-}
-
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Blend the antialiased edge inside the region against the panel stroke.
@@ -8970,13 +8977,12 @@ impl eframe::App for BarApp {
 
         let expanded = self.state.expanded;
         self.keep_prompt_focus = false;
-        let radius = panel_radius(expanded);
         #[cfg(windows)]
-        self.windows_region.sync(_frame, &ctx, radius);
+        self.windows_region.sync(_frame, &ctx, BAR_RADIUS);
         let panel_frame = Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(radius))
+            .corner_radius(CornerRadius::same(BAR_RADIUS))
             .inner_margin(if expanded {
                 Margin::symmetric(14, 12)
             } else {
@@ -9199,11 +9205,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             );
             #[cfg(windows)]
             if let Some(window) = cc.winit_window() {
-                app.windows_region.sync_initial(
-                    window,
-                    cc.egui_ctx.pixels_per_point(),
-                    panel_radius(app.state.expanded),
-                );
+                app.windows_region
+                    .sync_initial(window, cc.egui_ctx.pixels_per_point(), BAR_RADIUS);
             }
             Ok(Box::new(app))
         }),
@@ -12513,11 +12516,7 @@ mod tests {
                 let frame = Frame::new()
                     .fill(app.palette.panel)
                     .stroke(Stroke::new(1.0, app.palette.border))
-                    .corner_radius(CornerRadius::same(if expanded {
-                        PANEL_RADIUS
-                    } else {
-                        PILL_RADIUS
-                    }))
+                    .corner_radius(CornerRadius::same(BAR_RADIUS))
                     .inner_margin(if expanded {
                         Margin::symmetric(14, 12)
                     } else {
@@ -13038,12 +13037,10 @@ mod tests {
         let target = Vec2::new(752.0, 180.0);
         let stale = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
         let run_fit = |app: &mut BarApp, actual: Vec2, at: Instant| {
-            let mut input = egui::RawInput::default();
-            input
-                .viewports
-                .entry(egui::ViewportId::ROOT)
-                .or_default()
-                .inner_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, actual));
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, actual)),
+                ..Default::default()
+            };
             let mut out = ctx.run_ui(input, |_| {
                 app.fit_size_at(&ctx, target.x, target.y, at);
             });
@@ -13100,6 +13097,90 @@ mod tests {
             .0
         );
         assert_eq!(app.resize_retries, 0);
+    }
+
+    #[test]
+    fn fit_size_retry_limit_applies_per_refused_size() {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        let target = Vec2::new(752.0, 180.0);
+        let stale = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
+        let run_fit = |app: &mut BarApp, actual: Vec2, at: Instant| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, actual)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |_| {
+                app.fit_size_at(&ctx, target.x, target.y, at);
+            });
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|vp| vp.commands.contains(&ViewportCommand::InnerSize(target)))
+        };
+
+        // Each request takes effect for one frame before the compositor restores its own size.
+        let t0 = Instant::now();
+        let mut requests = 0;
+        for attempt in 0..u32::from(MAX_RESIZE_RETRIES) * 2 {
+            let at = t0 + RESIZE_RETRY_DELAY * attempt;
+            if run_fit(&mut app, stale, at) {
+                requests += 1;
+                assert!(!run_fit(&mut app, target, at + Duration::from_millis(5)));
+            }
+        }
+        assert_eq!(requests, u32::from(MAX_RESIZE_RETRIES) + 1);
+
+        // Leaving a layout that forced one size, such as tiling, gets a fresh set of retries.
+        let at = t0 + RESIZE_RETRY_DELAY * u32::from(MAX_RESIZE_RETRIES) * 3;
+        assert!(run_fit(&mut app, Vec2::new(410.0, 50.0), at));
+    }
+
+    #[test]
+    fn collapsed_bar_opens_at_its_content_size_and_keeps_it_while_typing() {
+        let opts = Options::parse_from(["freefall", "--bar", "--bar-theme", "dark"]);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+        let initial = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut BarApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, initial)),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            let resized = out.viewport_output.values().any(|vp| {
+                vp.commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, ViewportCommand::InnerSize(_)))
+            });
+            assert!(!resized, "bar asked for {:?}", app.requested_size);
+        };
+
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+
+        let prompt = Pos2::new(80.0, BAR_HEIGHT_INITIAL / 2.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: prompt,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(
+            &mut app,
+            vec![egui::Event::PointerMoved(prompt), button(true)],
+        );
+        run(&mut app, vec![button(false)]);
+        run(&mut app, vec![egui::Event::Text("open the log".into())]);
+        run(&mut app, vec![]);
+        assert_eq!(app.state.prompt_draft, "open the log");
     }
 
     #[test]
@@ -13188,11 +13269,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let frame = Frame::new()
-                        .fill(app.palette.panel)
-                        .stroke(Stroke::new(1.0, app.palette.border))
-                        .corner_radius(CornerRadius::same(PILL_RADIUS))
-                        .inner_margin(Margin::symmetric(8, 8));
+                    let frame = Frame::new().inner_margin(Margin::symmetric(9, 9));
                     egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                         app.collapsed_ui(ui, &ctx, now);
                     });
