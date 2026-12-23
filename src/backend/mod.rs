@@ -8,6 +8,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) mod portal;
 pub(crate) mod takeover;
+pub mod webos;
 #[cfg(any(windows, test))]
 pub(crate) mod win_capture;
 mod windows;
@@ -34,7 +35,7 @@ use tokio::time::sleep;
 
 use crate::{
     actions::Actions,
-    ink::{Tone, is_drawing},
+    ink::{Tone, is_drawing, is_reply},
     mirror::{self, Mirror},
     options::{Mode, Options},
     overlay::{OutputTarget, WinOverlayTarget},
@@ -45,8 +46,9 @@ use crate::{
 use android::Android;
 pub use capture::{Capture, OutputTransform};
 use capture::{Compositor, Monitor, Source, current_compositor};
-use ios::{Ios, IosCapture, IosConfig};
+use ios::{Ios, IosCapture};
 use linux::Linux;
+use webos::{Webos, WebosCapture, WebosClient, WebosConfig};
 use windows::Windows;
 
 /// Input device permissions granted by an XDG Desktop Portal RemoteDesktop session.
@@ -73,6 +75,7 @@ enum Input {
     Windows(Box<Windows>),
     Android(Android),
     Ios(Ios),
+    Webos(Webos),
 }
 
 pub struct Backend {
@@ -275,7 +278,7 @@ impl Backend {
             Mode::Ios => {
                 let dimensions = Arc::new(RwLock::new((0, 0)));
                 let screen = ios::SCREEN;
-                let config = IosConfig::from_options(opts);
+                let (config, usb_guard) = ios::prepare(opts).await?;
                 let (mirror, renderer) = if !opts.overlay() {
                     (None, None)
                 } else if opts.ios_text_only() {
@@ -284,13 +287,36 @@ impl Backend {
                     let (mirror, renderer) = Mirror::open(screen, !opts.print_context)?;
                     (Some(mirror), Some(renderer))
                 };
-                let capture = Capture::new(Source::Ios(IosCapture::new(
+                let capture = Capture::new(Source::Ios(IosCapture::with_usb_guard(
                     config.clone(),
                     screen,
                     dimensions.clone(),
                     mirror,
+                    usb_guard,
                 )));
                 let input = Input::Ios(Ios::new(config, dimensions));
+                (screen, capture, renderer, input)
+            }
+            Mode::Webos => {
+                let dimensions = Arc::new(RwLock::new((0, 0)));
+                let screen = webos::SCREEN;
+                let config = WebosConfig::from_options(opts);
+                let (mirror, renderer) = if !opts.overlay() {
+                    (None, None)
+                } else {
+                    let (mirror, renderer) = Mirror::open(screen, !opts.print_context)?;
+                    (Some(mirror), Some(renderer))
+                };
+                let mjpeg_url = config.mjpeg_url.clone();
+                let client = WebosClient::new(config);
+                let capture = Capture::new(Source::Webos(WebosCapture::new(
+                    client.clone(),
+                    mjpeg_url,
+                    screen,
+                    dimensions,
+                    mirror,
+                )));
+                let input = Input::Webos(Webos::new(client));
                 (screen, capture, renderer, input)
             }
         };
@@ -315,6 +341,10 @@ impl Backend {
             linux.check_input()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn mirror_window_open(&self) -> bool {
+        self.capture.mirror_window_open()
     }
 
     pub(crate) async fn restore_display(&mut self) -> Result<()> {
@@ -405,6 +435,12 @@ impl Backend {
                 .context("Overlay unavailable")?
                 .apply(cmd)
                 .await?;
+            if let Input::Webos(webos) = &self.input
+                && is_reply(cmd)
+                && let Some(text) = cmd["text"].as_str()
+            {
+                webos.spawn_toast(text);
+            }
             return Ok(applied.cleared);
         }
         match kind {
@@ -449,6 +485,7 @@ impl Backend {
             Input::Windows(windows) => windows.execute_with_permit(kind, cmd, permit).await?,
             Input::Android(android) => android.execute(kind, cmd).await?,
             Input::Ios(ios) => ios.execute(kind, cmd).await?,
+            Input::Webos(webos) => webos.execute(kind, cmd).await?,
         }
         Ok(false)
     }
@@ -457,6 +494,7 @@ impl Backend {
         match &mut self.input {
             Input::Android(device) => device.cancel_drag(),
             Input::Ios(device) => device.cancel_drag(),
+            Input::Webos(device) => device.cancel_drag(),
             _ => {}
         }
     }
@@ -469,6 +507,7 @@ impl Backend {
             Input::Windows(windows) => windows.execute("computer.release", &Value::Null).await?,
             Input::Android(device) => device.cancel_drag(),
             Input::Ios(device) => device.cancel_drag(),
+            Input::Webos(device) => device.release_drag().await?,
             _ => {}
         }
         Ok(())
@@ -483,6 +522,7 @@ impl Backend {
                 windows.reset().await;
                 Ok(())
             }
+            Input::Webos(webos) => webos.release_drag().await,
             _ => Ok(()),
         };
         self.step = 1;

@@ -171,6 +171,7 @@ The native Kotlin/Compose Android app ([`android/`](android/)) runs directly on 
 | **Android** *(on-device app, [`android/`](android/))* | Shizuku `UserService` (~100 ms) or Portal fallback (~400 ms) | Two-window native overlay: click-through ink, leader callouts & tap ripples + draggable HUD pill & controls card | Shizuku `UiAutomation` / Portal touch, swipe, typing & nav keys | Native Android WebRTC (`microphone` FGS) + dictation |
 | **Android** *(PC via ADB)* | `adb exec-out screencap` (540×1200 portrait) | Not available | `adb shell input` (taps, swipes, ASCII text, nav keys) | — |
 | **iPhone** *(via WebDriverAgent, experimental)* | WebDriverAgent MJPEG or `/screenshot` (540×1170 portrait) | Live phone window on your computer, or text only | WebDriverAgent taps, swipes, typing & Home/volume buttons | — |
+| **LG webOS TV** *(via local SSAP)* | Built-in `ssap://tv/executeOneShot` (960×540 landscape, no root) or optional MJPEG | Floating 16:9 live TV mirror window on your computer + optional native TV toast replies | Calibrated Magic Remote pointer, D-pad, Home/Back/media keys & IME typing | — |
 | **Sandbox** *(default)* | Built-in synthetic two-button desktop (pure Rust) | Rendered directly into the sandbox stream | Virtual pointer, keyboard, and buttons | Optional |
 
 <details>
@@ -191,6 +192,11 @@ The native Kotlin/Compose Android app ([`android/`](android/)) runs directly on 
   freefall --mode ios --ios-wda-url http://PHONE_IP:8100 --interactive
   ```
   `FREEFALL_IOS_WDA_URL` and `ios_wda_url` in `config.toml` also set the address. Video comes from port 9100; change it with `ios_mjpeg_url`, or use `"off"` for screenshots only. Set **Auto-Lock** to **Never** while connected: the view goes black when the phone locks, and text typed just after that is lost. WebDriverAgent has no authentication, so anyone on the same network can control the phone while it runs.
+- **LG webOS TV (`--mode webos`):** Freefall drives an LG Smart TV over its local SSAP WebSocket API (`wss://<TV_IP>:3001`) without rooting the TV. Choose **LG TV…** in the control bar target dropdown to discover your TV on the LAN and accept the one-time pairing prompt on the TV screen; paired TVs (ID, name, last address, client key, and pinned leaf TLS certificate SHA-256 fingerprint) are saved in `$XDG_STATE_HOME/freefall/webos-tvs.json` (`0600`). Built-in `ssap://tv/executeOneShot` captures 960×540 frames (~2.5–3 FPS), or set `webos_mjpeg_url` / `--webos-mjpeg-url` for an external MJPEG stream. Brief `text1` replies also appear as native LG TV toast notifications unless disabled with `--no-webos-toasts`, `webos_toasts = false`, or **Settings → General → TV toasts**. For CLI use:
+  ```sh
+  freefall --mode webos --bar --fps 3
+  ```
+  Override the address or key with `--webos-url` / `FREEFALL_WEBOS_URL` / `webos_url` and `--webos-key` / `FREEFALL_WEBOS_KEY` / `webos_key`. DRM-protected streaming video may capture as black depending on the app.
 - **Sandbox (default mode):** Running `freefall` with no flags starts a real Skydive session against a synthetic two-button task without sharing your desktop. With `--ui`, `--mic`, or `--interactive`, the sandbox waits for your request. Native desktop sessions enable the microphone by default when capture is available (`pacat` on Linux); pass `--no-mic` or set `mic = false` in `config.toml` to turn it off.
 
 </details>
@@ -460,7 +466,7 @@ Each action maps an exact name and short description to a fixed `argv` array (ex
 
 ### Remember tasks across connections (experimental)
 
-Set `task_memory = true` in `config.toml` (or `session.json`), enable **Task memory (beta)** in `--bar` (**Settings → General** or **Context** while disconnected), or override per run with `--task-memory` / `--no-task-memory`. Toggling it in the bar saves to `config.toml`, keeping configuration separate from the local task archive. Available for Linux, Windows and sandbox sessions (ignored in Android and iOS modes). Each user and account has a separate archive. Native and Chromium sessions share it. Sandbox sessions use their own archive.
+Set `task_memory = true` in `config.toml` (or `session.json`), enable **Task memory (beta)** in `--bar` (**Settings → General** or **Context** while disconnected), or override per run with `--task-memory` / `--no-task-memory`. Toggling it in the bar saves to `config.toml`, keeping configuration separate from the local task archive. Available for Linux, Windows and sandbox sessions (ignored in Android, iOS and webOS modes). Each user and account has a separate archive. Native and Chromium sessions share it. Sandbox sessions use their own archive.
 
 When enabled, Freefall saves task records locally and sends the snapshot and requested history pages back to Skydive on reconnect. Freefall tries to resume unfinished work. [Live testing](docs/protocol.md#task-history-on-reconnect) confirmed text recall for a completed task. Voice recall and resuming unfinished tasks remain unverified.
 

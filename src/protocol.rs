@@ -148,6 +148,12 @@ impl Screen {
             }
             if opts.mode == Mode::Ios && !text_only {
                 context.push_str(" The user sees drawings over a live view of the phone on their computer, not on the phone itself.");
+            } else if opts.mode == Mode::Webos {
+                if opts.webos_toasts_enabled() {
+                    context.push_str(" The user sees drawings over a live view of the TV on their computer, and brief text1 replies also appear as on-screen toast notifications on the TV.");
+                } else {
+                    context.push_str(" The user sees drawings over a live view of the TV on their computer, not on the TV itself.");
+                }
             }
             if x11_replies {
                 context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
@@ -1349,6 +1355,7 @@ mod tests {
             (Mode::Windows, true, false),
             (Mode::Android, true, false),
             (Mode::Ios, true, false),
+            (Mode::Webos, true, false),
         ] {
             opts.mode = mode;
             opts.set_share_hyprland_bindings(share);
@@ -1482,6 +1489,7 @@ mod tests {
             ("sandbox", "macos"),
             ("android", "macos"),
             ("ios", "macos"),
+            ("webos", "macos"),
             ("windows", "windows"),
         ] {
             let session = screen.session(&Options::parse_from(["freefall", "--mode", mode]));

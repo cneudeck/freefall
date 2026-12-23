@@ -1,5 +1,6 @@
 //! Skydive's drawings and replies for a phone that has no overlay of its own.
 use std::{
+    collections::VecDeque,
     io::{IsTerminal, Read},
     process::Stdio,
     sync::{
@@ -7,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -59,13 +60,18 @@ pub struct Mirror {
 impl Mirror {
     pub fn open(screen: Screen, window: bool) -> Result<(Self, Renderer)> {
         let window = if window && !cfg!(test) {
-            open_window()
+            open_window(screen)
                 .inspect_err(|e| eprintln!("[MIRROR] Window unavailable: {e:#}"))
                 .ok()
         } else {
             None
         };
         Self::with_window(screen, window)
+    }
+
+    /// True while a mirror window child process is still open and accepting frames.
+    pub fn is_window_open(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| !w.frames.is_closed())
     }
 
     fn with_window(screen: Screen, window: Option<Arc<WindowHandle>>) -> Result<(Self, Renderer)> {
@@ -222,13 +228,17 @@ fn reject(request: Request) {
 }
 
 /// The bar already owns this process's event loop, so the window runs in a child.
-fn open_window() -> Result<Arc<WindowHandle>> {
-    let child = crate::process::command(std::env::current_exe()?)
-        .arg("--mirror-window")
+fn open_window(screen: Screen) -> Result<Arc<WindowHandle>> {
+    let mut cmd = crate::process::command(std::env::current_exe()?);
+    cmd.arg("--mirror-window");
+    if screen.width >= screen.height {
+        cmd.env("FREEFALL_MIRROR_TARGET", "tv");
+    }
+    let child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
-        .context("Cannot start the phone mirror")?;
+        .context("Cannot start the live mirror overlay")?;
     let (handle, _task) = drive_window(child, WRITE_TIMEOUT, SHUTDOWN_GRACE)?;
     Ok(handle)
 }
@@ -380,9 +390,295 @@ impl FrameSlot {
     }
 }
 
+const MIRROR_APP_ID: &str = "freefall-mirror";
+const HUD_HEIGHT: f32 = 30.0;
+const STALE_FRAME_AFTER: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MirrorWindowSpec {
+    title: &'static str,
+    badge: &'static str,
+    waiting_label: &'static str,
+    default_size: [f32; 2],
+    compact_size: [f32; 2],
+    expanded_size: [f32; 2],
+    min_size: [f32; 2],
+}
+
+fn mirror_window_spec(target: Option<&str>) -> MirrorWindowSpec {
+    if target.is_some_and(|t| t.eq_ignore_ascii_case("tv")) {
+        MirrorWindowSpec {
+            title: "Freefall TV",
+            badge: "TV",
+            waiting_label: "Waiting for TV feed…",
+            default_size: [640.0, 360.0 + HUD_HEIGHT],
+            compact_size: [480.0, 270.0 + HUD_HEIGHT],
+            expanded_size: [960.0, 540.0 + HUD_HEIGHT],
+            min_size: [320.0, 180.0 + HUD_HEIGHT],
+        }
+    } else {
+        MirrorWindowSpec {
+            title: "Freefall phone",
+            badge: "iPhone",
+            waiting_label: "Waiting for phone feed…",
+            default_size: [360.0, 780.0 + HUD_HEIGHT],
+            compact_size: [260.0, 563.0 + HUD_HEIGHT],
+            expanded_size: [440.0, 953.0 + HUD_HEIGHT],
+            min_size: [200.0, 433.0 + HUD_HEIGHT],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlaySizePreset {
+    Default,
+    Compact,
+    Expanded,
+}
+
+impl OverlaySizePreset {
+    fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Compact,
+            Self::Compact => Self::Expanded,
+            Self::Expanded => Self::Default,
+        }
+    }
+
+    fn size(self, spec: MirrorWindowSpec) -> [f32; 2] {
+        match self {
+            Self::Default => spec.default_size,
+            Self::Compact => spec.compact_size,
+            Self::Expanded => spec.expanded_size,
+        }
+    }
+
+    fn button_label(self) -> &'static str {
+        match self {
+            Self::Default => "Compact",
+            Self::Compact => "Large",
+            Self::Expanded => "Fit",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod hyprland_overlay {
+    use std::{process::Command, sync::mpsc, thread, time::Duration};
+
+    use serde::Deserialize;
+
+    use super::MIRROR_APP_ID;
+
+    const RETRY_DELAYS_MS: &[u64] = &[40, 80, 160, 320, 640, 1000];
+    const MARGIN_PX: i32 = 16;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum OverlayCmd {
+        SetPinned(bool),
+    }
+
+    #[derive(Clone, Debug, Deserialize)]
+    struct Client {
+        address: String,
+        class: String,
+        pid: i64,
+        mapped: bool,
+        #[serde(default)]
+        xwayland: bool,
+        floating: bool,
+        pinned: bool,
+        monitor: i64,
+        size: [i32; 2],
+    }
+
+    #[derive(Clone, Debug, Deserialize)]
+    pub(super) struct Monitor {
+        pub(super) id: i64,
+        pub(super) x: i32,
+        pub(super) y: i32,
+        pub(super) width: i32,
+        pub(super) height: i32,
+        pub(super) scale: f32,
+        #[serde(default)]
+        pub(super) transform: u8,
+        #[serde(default)]
+        pub(super) reserved: [i32; 4],
+    }
+
+    pub(super) fn bottom_right_position(mon: &Monitor, win_size: [i32; 2]) -> [i32; 2] {
+        let [left, top, right, bottom] = mon.reserved;
+        let (w, h) = if mon.transform % 2 == 1 {
+            (mon.height, mon.width)
+        } else {
+            (mon.width, mon.height)
+        };
+        let usable_w = (w as f32 / mon.scale).round() as i32 - left - right;
+        let usable_h = (h as f32 / mon.scale).round() as i32 - top - bottom;
+        let origin_x = mon.x + left;
+        let origin_y = mon.y + top;
+        let max_x = origin_x + (usable_w - win_size[0]).max(0);
+        let max_y = origin_y + (usable_h - win_size[1]).max(0);
+        let x = (origin_x + usable_w - win_size[0] - MARGIN_PX).clamp(origin_x, max_x);
+        let y = (origin_y + usable_h - win_size[1] - MARGIN_PX).clamp(origin_y, max_y);
+        [x, y]
+    }
+
+    fn valid_address(address: &str) -> bool {
+        address
+            .strip_prefix("0x")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    fn hyprctl(args: &[&str]) -> Option<String> {
+        let out = Command::new("hyprctl").args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn dispatch(target: &str, method: &str, params: &str, legacy: &str, args: &str) {
+        let expr = format!("hl.dsp.window.{method}({{window='{target}',{params}}})");
+        if let Some(out) = hyprctl(&["dispatch", &expr])
+            && out.trim().eq_ignore_ascii_case("ok")
+        {
+            return;
+        }
+        let _ = hyprctl(&["dispatch", legacy, args]);
+    }
+
+    fn find_client(pid: u32) -> Option<Client> {
+        let raw = hyprctl(&["-j", "clients"])?;
+        let clients: Vec<Client> = serde_json::from_str(&raw).ok()?;
+        clients.into_iter().find(|c| {
+            c.mapped
+                && !c.xwayland
+                && c.pid == i64::from(pid)
+                && c.class == MIRROR_APP_ID
+                && valid_address(&c.address)
+        })
+    }
+
+    fn configure_initial(pid: u32, pinned: bool) -> Option<String> {
+        let mut client = None;
+        for &delay in RETRY_DELAYS_MS {
+            thread::sleep(Duration::from_millis(delay));
+            if let Some(found) = find_client(pid) {
+                client = Some(found);
+                break;
+            }
+        }
+        let mut client = client?;
+        let target = format!("address:{}", client.address);
+        if !client.floating {
+            dispatch(&target, "float", "action='set'", "setfloating", &target);
+            if let Some(updated) = find_client(pid) {
+                client = updated;
+            }
+        }
+        if pinned && !client.pinned {
+            dispatch(&target, "pin", "action='set'", "pin", &target);
+        }
+        let batch = format!("setprop {target} decorate 0 ; setprop {target} no_blur 1");
+        let _ = hyprctl(&["--batch", &batch]);
+
+        if client.floating
+            && client.size[0] > 0
+            && client.size[1] > 0
+            && let Some(raw_mons) = hyprctl(&["-j", "monitors"])
+            && let Ok(monitors) = serde_json::from_str::<Vec<Monitor>>(&raw_mons)
+            && let Some(mon) = monitors
+                .iter()
+                .find(|m| m.id == client.monitor && m.scale.is_finite() && m.scale > 0.0)
+        {
+            let [x, y] = bottom_right_position(mon, client.size);
+            dispatch(
+                &target,
+                "move",
+                &format!("x={x},y={y},relative=false"),
+                "movewindowpixel",
+                &format!("exact {x} {y},{target}"),
+            );
+        }
+        Some(client.address)
+    }
+
+    pub(super) fn spawn(initial_pinned: bool) -> Option<mpsc::Sender<OverlayCmd>> {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none_or(|v| v.is_empty()) {
+            return None;
+        }
+        let pid = std::process::id();
+        let (tx, rx) = mpsc::channel::<OverlayCmd>();
+        thread::Builder::new()
+            .name("mirror-hyprland".into())
+            .spawn(move || {
+                let mut address = configure_initial(pid, initial_pinned);
+                while let Ok(cmd) = rx.recv() {
+                    let OverlayCmd::SetPinned(pin) = cmd;
+                    if address.is_none() {
+                        address = find_client(pid).map(|c| c.address);
+                    }
+                    let Some(addr) = address.as_deref() else {
+                        continue;
+                    };
+                    if let Some(current) = find_client(pid)
+                        && current.pinned == pin
+                    {
+                        continue;
+                    }
+                    let target = format!("address:{addr}");
+                    let params = if pin {
+                        "action='set'"
+                    } else {
+                        "action='unset'"
+                    };
+                    dispatch(&target, "pin", params, "pin", &target);
+                }
+            })
+            .ok()?;
+        Some(tx)
+    }
+}
+
 struct MirrorApp {
     frames: FrameSlot,
     texture: Option<egui::TextureHandle>,
+    spec: MirrorWindowSpec,
+    pinned: bool,
+    preset: OverlaySizePreset,
+    last_frame_at: Option<Instant>,
+    frame_times: VecDeque<Instant>,
+    frame_resolution: Option<[usize; 2]>,
+    #[cfg(target_os = "linux")]
+    hyprland: Option<std::sync::mpsc::Sender<hyprland_overlay::OverlayCmd>>,
+}
+
+impl MirrorApp {
+    fn record_frame(&mut self, resolution: [usize; 2], now: Instant) {
+        self.last_frame_at = Some(now);
+        self.frame_resolution = Some(resolution);
+        self.frame_times.push_back(now);
+        let cutoff = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
+        while self.frame_times.front().is_some_and(|&t| t < cutoff) {
+            self.frame_times.pop_front();
+        }
+    }
+
+    fn measured_fps(&self, now: Instant) -> Option<f32> {
+        let first = *self.frame_times.front()?;
+        let count = self.frame_times.len();
+        if count < 2 {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(first).as_secs_f32();
+        (elapsed > 0.15).then(|| (count - 1) as f32 / elapsed)
+    }
+
+    fn is_live(&self, now: Instant) -> bool {
+        self.last_frame_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= STALE_FRAME_AFTER)
+    }
 }
 
 impl Drop for MirrorApp {
@@ -393,19 +689,207 @@ impl Drop for MirrorApp {
 
 impl eframe::App for MirrorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let now = Instant::now();
         if let Some(image) = self.frames.take() {
+            self.record_frame(image.resolution(), now);
             let options = egui::TextureOptions::LINEAR;
             match &mut self.texture {
                 Some(texture) => texture.set(image, options),
-                None => self.texture = Some(ui.ctx().load_texture("phone", image, options)),
+                None => self.texture = Some(ui.ctx().load_texture("mirror", image, options)),
             }
         }
-        let area = ui.max_rect();
-        ui.painter().rect_filled(area, 0.0, egui::Color32::BLACK);
-        ui.centered_and_justified(|ui| match &self.texture {
+
+        let live = self.is_live(now);
+        let bg = egui::Color32::from_rgb(13, 15, 19);
+        let hud_bg = egui::Color32::from_rgb(20, 22, 27);
+        let border = egui::Color32::from_rgb(48, 53, 66);
+        let text_primary = egui::Color32::from_rgb(235, 238, 245);
+        let text_muted = egui::Color32::from_rgb(148, 156, 172);
+        let dot_color = if live {
+            egui::Color32::from_rgb(34, 197, 94)
+        } else {
+            egui::Color32::from_rgb(245, 158, 11)
+        };
+        let pin_fill = if self.pinned {
+            egui::Color32::from_rgb(37, 99, 235)
+        } else {
+            egui::Color32::from_rgb(36, 40, 49)
+        };
+
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full, 0.0, bg);
+
+        let hud_rect = egui::Rect::from_min_max(
+            full.min,
+            egui::pos2(full.max.x, (full.min.y + HUD_HEIGHT).min(full.max.y)),
+        );
+        ui.painter().rect_filled(hud_rect, 0.0, hud_bg);
+        ui.painter().line_segment(
+            [
+                egui::pos2(hud_rect.min.x, hud_rect.max.y),
+                egui::pos2(hud_rect.max.x, hud_rect.max.y),
+            ],
+            egui::Stroke::new(1.0, border),
+        );
+
+        let mut hud_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(hud_rect.shrink2(egui::vec2(8.0, 2.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        hud_ui.spacing_mut().item_spacing.x = 6.0;
+
+        let (dot_rect, _) = hud_ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        hud_ui
+            .painter()
+            .circle_filled(dot_rect.center(), 3.5, dot_color);
+
+        hud_ui.label(
+            egui::RichText::new(format!("Freefall · {}", self.spec.badge))
+                .size(12.0)
+                .strong()
+                .color(text_primary),
+        );
+
+        let telemetry = match (self.frame_resolution, self.measured_fps(now)) {
+            (Some([w, h]), Some(fps)) if live => format!("{w}×{h} · {fps:.1} fps"),
+            (Some([w, h]), _) if live => format!("{w}×{h}"),
+            (Some([w, h]), _) => format!("{w}×{h} · paused"),
+            (None, _) => "waiting".to_owned(),
+        };
+        let left_end = hud_ui
+            .label(egui::RichText::new(telemetry).size(11.0).color(text_muted))
+            .rect
+            .right();
+
+        let right_start = hud_ui
+            .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let close_btn = ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("×").size(13.0).color(text_primary))
+                            .fill(egui::Color32::from_rgb(36, 40, 49))
+                            .corner_radius(4.0)
+                            .min_size(egui::vec2(20.0, 20.0)),
+                    )
+                    .on_hover_text("Close live view");
+                if close_btn.clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+
+                let size_btn = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(self.preset.button_label())
+                                .size(10.5)
+                                .color(text_primary),
+                        )
+                        .fill(egui::Color32::from_rgb(36, 40, 49))
+                        .corner_radius(4.0)
+                        .min_size(egui::vec2(0.0, 20.0)),
+                    )
+                    .on_hover_text("Cycle overlay size (Compact / Large / Fit)");
+                if size_btn.clicked() {
+                    self.preset = self.preset.next();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                        self.preset.size(self.spec).into(),
+                    ));
+                }
+
+                let pin_btn = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(if self.pinned { "Pinned" } else { "Pin" })
+                                .size(10.5)
+                                .color(text_primary),
+                        )
+                        .fill(pin_fill)
+                        .corner_radius(4.0)
+                        .min_size(egui::vec2(0.0, 20.0)),
+                    )
+                    .on_hover_text("Keep overlay floating on top across workspaces");
+                if pin_btn.clicked() {
+                    self.pinned = !self.pinned;
+                    let level = if self.pinned {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    };
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+                    #[cfg(target_os = "linux")]
+                    if let Some(tx) = &self.hyprland {
+                        let _ = tx.send(hyprland_overlay::OverlayCmd::SetPinned(self.pinned));
+                    }
+                }
+                pin_btn.rect.left()
+            })
+            .inner;
+
+        let drag_rect = egui::Rect::from_min_max(
+            egui::pos2(hud_rect.min.x, hud_rect.min.y),
+            egui::pos2(right_start.max(left_end) - 4.0, hud_rect.max.y),
+        );
+        if drag_rect.width() > 8.0 {
+            let drag = ui
+                .interact(
+                    drag_rect,
+                    ui.scope_id().with("mirror_drag"),
+                    egui::Sense::click_and_drag(),
+                )
+                .on_hover_cursor(egui::CursorIcon::Grab);
+            if drag.is_pointer_button_down_on() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
+
+        let body_rect = egui::Rect::from_min_max(egui::pos2(full.min.x, hud_rect.max.y), full.max);
+        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+        body_ui.centered_and_justified(|ui| match &self.texture {
             Some(texture) => ui.add(egui::Image::new(texture).shrink_to_fit()),
-            None => ui.colored_label(egui::Color32::GRAY, "Waiting for the phone…"),
+            None => ui.colored_label(text_muted, self.spec.waiting_label),
         });
+
+        // Subtle bottom-right resize grip for frameless overlay resizing.
+        let grip = egui::Rect::from_min_max(
+            egui::pos2(
+                (full.max.x - 16.0).max(full.min.x),
+                (full.max.y - 16.0).max(hud_rect.max.y),
+            ),
+            full.max,
+        );
+        let resize = ui
+            .interact(
+                grip,
+                ui.scope_id().with("mirror_resize"),
+                egui::Sense::drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+        if resize.drag_started() || resize.is_pointer_button_down_on() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::BeginResize(
+                    egui::ResizeDirection::SouthEast,
+                ));
+        }
+        let p = ui.painter();
+        for offset in [4.0, 8.0, 12.0] {
+            p.line_segment(
+                [
+                    egui::pos2(full.max.x - offset, full.max.y - 2.0),
+                    egui::pos2(full.max.x - 2.0, full.max.y - offset),
+                ],
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(200, 210, 230, 120),
+                ),
+            );
+        }
+        p.rect_stroke(
+            full.shrink(0.5),
+            0.0,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -419,24 +903,32 @@ pub fn run_window() -> Result<()> {
         !std::io::stdin().is_terminal(),
         "--mirror-window is an internal helper that reads frames from stdin"
     );
+    let target = std::env::var("FREEFALL_MIRROR_TARGET").ok();
+    let spec = mirror_window_spec(target.as_deref());
+    let initial_pinned = true;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Freefall phone")
-            .with_app_id("freefall-mirror")
-            .with_inner_size([400.0, 866.0])
-            .with_min_inner_size([200.0, 433.0])
+            .with_title(spec.title)
+            .with_app_id(MIRROR_APP_ID)
+            .with_inner_size(spec.default_size)
+            .with_min_inner_size(spec.min_size)
+            .with_decorations(false)
+            .with_resizable(true)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop)
             .with_active(false),
         ..Default::default()
     };
     let reader_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
     let error_slot = reader_error.clone();
     let result = eframe::run_native(
-        "freefall-mirror",
+        MIRROR_APP_ID,
         options,
         Box::new(move |cc| {
             let frames = FrameSlot::default();
             let slot = frames.clone();
             let ctx = cc.egui_ctx.clone();
+            #[cfg(target_os = "linux")]
+            let hyprland = hyprland_overlay::spawn(initial_pinned);
             thread::spawn(move || {
                 let mut input = std::io::stdin().lock();
                 loop {
@@ -462,11 +954,19 @@ pub fn run_window() -> Result<()> {
             Ok(Box::new(MirrorApp {
                 frames,
                 texture: None,
+                spec,
+                pinned: initial_pinned,
+                preset: OverlaySizePreset::Default,
+                last_frame_at: None,
+                frame_times: VecDeque::new(),
+                frame_resolution: None,
+                #[cfg(target_os = "linux")]
+                hyprland,
             }))
         }),
     );
     if let Err(e) = result {
-        bail!("Phone mirror failed: {e}");
+        bail!("Live mirror overlay failed: {e}");
     }
     if let Some(err) = reader_error.lock().unwrap().take() {
         return Err(err);
@@ -478,6 +978,50 @@ pub fn run_window() -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mirror_window_spec_adapts_for_phone_and_tv() {
+        let phone = mirror_window_spec(None);
+        assert_eq!(phone.title, "Freefall phone");
+        assert_eq!(phone.badge, "iPhone");
+        assert!(phone.default_size[0] < phone.default_size[1]);
+        assert_eq!(
+            OverlaySizePreset::Default.next(),
+            OverlaySizePreset::Compact
+        );
+        assert_eq!(
+            OverlaySizePreset::Compact.next(),
+            OverlaySizePreset::Expanded
+        );
+        assert_eq!(
+            OverlaySizePreset::Expanded.next(),
+            OverlaySizePreset::Default
+        );
+
+        let tv = mirror_window_spec(Some("tv"));
+        assert_eq!(tv.title, "Freefall TV");
+        assert_eq!(tv.badge, "TV");
+        assert!(tv.default_size[0] > tv.default_size[1]);
+        assert_eq!(tv.expanded_size, [960.0, 540.0 + HUD_HEIGHT]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprland_overlay_positions_at_bottom_right_within_reserved_bounds() {
+        let mon = hyprland_overlay::Monitor {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            scale: 2.0,
+            transform: 0,
+            reserved: [0, 32, 0, 0],
+        };
+        // Logical area: 1920x1048 starting at (0, 32).
+        let pos = hyprland_overlay::bottom_right_position(&mon, [360, 810]);
+        assert_eq!(pos, [1920 - 360 - 16, 32 + 1048 - 810 - 16]);
+    }
 
     const SCREEN: Screen = Screen {
         width: 540,

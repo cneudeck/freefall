@@ -610,6 +610,13 @@ pub enum BarAction {
         approved: bool,
     },
     PauseActions(bool),
+    SetMode(Mode),
+    SelectWebosTv(Option<String>),
+    WebosDiscover,
+    WebosPair(crate::backend::webos::DiscoveredTv),
+    WebosCancelPair,
+    WebosForgetTv(String),
+    ToggleMirrorPreview,
     SetMic(bool),
     SetOverlayVisible(bool),
     Disconnect,
@@ -691,6 +698,38 @@ impl SignInUiState {
 
     pub fn is_visible(&self) -> bool {
         !matches!(self, Self::Idle)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WebosPairState {
+    #[default]
+    Idle,
+    Discovering,
+    Pairing {
+        tv_name: String,
+        remaining_secs: Option<u64>,
+    },
+}
+
+impl WebosPairState {
+    pub fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    pub fn status_text(&self) -> Option<String> {
+        match self {
+            Self::Idle => None,
+            Self::Discovering => Some("Searching for LG TVs…".into()),
+            Self::Pairing {
+                tv_name,
+                remaining_secs: None,
+            } => Some(format!("Connecting to {tv_name}…")),
+            Self::Pairing {
+                remaining_secs: Some(secs),
+                ..
+            } => Some(format!("Accept on your TV ({secs}s)")),
+        }
     }
 }
 
@@ -818,6 +857,12 @@ pub struct SettingsEditor {
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
     pub ios_view: IosView,
+    pub ios_usb: Option<bool>,
+    pub ios_wda_url: String,
+    pub ios_mjpeg_url: String,
+    pub ios_wda_bundle_id: String,
+    pub webos_url: String,
+    pub webos_toasts: bool,
     windows_action_speed: crate::config::ActionSpeed,
     pub monitors: Monitors,
     pub context: String,
@@ -888,6 +933,12 @@ impl SettingsEditor {
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
             ios_view: cfg.ios_view.unwrap_or_default(),
+            ios_usb: cfg.ios_usb,
+            ios_wda_url: cfg.ios_wda_url.clone().unwrap_or_default(),
+            ios_mjpeg_url: cfg.ios_mjpeg_url.clone().unwrap_or_default(),
+            ios_wda_bundle_id: cfg.ios_wda_bundle_id.clone().unwrap_or_default(),
+            webos_url: cfg.webos_url.clone().unwrap_or_default(),
+            webos_toasts: cfg.webos_toasts.unwrap_or(true),
             windows_action_speed: cfg.windows_action_speed.unwrap_or_default(),
             monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
@@ -984,6 +1035,31 @@ impl SettingsEditor {
         } else {
             self.speaker_device.clone()
         };
+        let ios_wda_url = if base.ios_wda_url.as_deref() == Some(self.ios_wda_url.as_str()) {
+            base.ios_wda_url.clone()
+        } else {
+            let trimmed = self.ios_wda_url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let ios_mjpeg_url = if base.ios_mjpeg_url.as_deref() == Some(self.ios_mjpeg_url.as_str()) {
+            base.ios_mjpeg_url.clone()
+        } else {
+            let trimmed = self.ios_mjpeg_url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let ios_wda_bundle_id =
+            if base.ios_wda_bundle_id.as_deref() == Some(self.ios_wda_bundle_id.as_str()) {
+                base.ios_wda_bundle_id.clone()
+            } else {
+                let trimmed = self.ios_wda_bundle_id.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            };
+        let webos_url = if base.webos_url.as_deref() == Some(self.webos_url.as_str()) {
+            base.webos_url.clone()
+        } else {
+            let trimmed = self.webos_url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
             windows_show_hotkey: self.windows_show_hotkey.clone(),
@@ -1036,9 +1112,15 @@ impl SettingsEditor {
                 PlannerConfig::default(),
             ),
             rtc_http_proxy: base.rtc_http_proxy.clone(),
-            ios_wda_url: base.ios_wda_url.clone(),
-            ios_mjpeg_url: base.ios_mjpeg_url.clone(),
+            ios_wda_url,
+            ios_mjpeg_url,
+            ios_usb: self.ios_usb,
+            ios_wda_bundle_id,
             ios_view: merge_setting(base.ios_view, self.ios_view, IosView::default()),
+            webos_url,
+            webos_key: base.webos_key.clone(),
+            webos_mjpeg_url: base.webos_mjpeg_url.clone(),
+            webos_toasts: merge_setting(base.webos_toasts, self.webos_toasts, true),
             windows_action_speed: merge_setting(
                 base.windows_action_speed,
                 self.windows_action_speed,
@@ -1302,6 +1384,27 @@ fn format_compact_number(value: f64) -> String {
     }
 }
 
+fn target_mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Linux => "Linux",
+        Mode::Windows => "Windows",
+        Mode::Ios => "iPhone",
+        Mode::Webos => "webOS TV",
+        Mode::Android => "Android",
+        Mode::Sandbox => "Sandbox",
+    }
+}
+
+fn host_desktop_mode_for(mode: Mode) -> Option<Mode> {
+    if cfg!(target_os = "linux") && matches!(mode, Mode::Linux | Mode::Ios | Mode::Webos) {
+        Some(Mode::Linux)
+    } else if cfg!(windows) && matches!(mode, Mode::Windows | Mode::Ios | Mode::Webos) {
+        Some(Mode::Windows)
+    } else {
+        None
+    }
+}
+
 fn detected_compositor(mode: Mode) -> Compositor {
     if mode == Mode::Linux {
         current_compositor()
@@ -1372,6 +1475,17 @@ enum BarEvent {
     WindowsMonitors(Vec<WindowsMonitorInfo>),
     /// Live desktop overlay visibility of the active session or preview; `None` when unavailable.
     LiveOverlay(Option<bool>),
+    /// Offline live-view mirror overlay state for remote targets (iOS / webOS).
+    MirrorPreview {
+        active: bool,
+        starting: bool,
+    },
+    WebosPairState(WebosPairState),
+    WebosDiscovered(Vec<crate::backend::webos::DiscoveredTv>),
+    WebosPaired(crate::backend::webos::PairedTv),
+    WebosPairedList(Vec<crate::backend::webos::PairedTv>),
+    WebosPairFailed(String),
+    WebosPairCancelled,
     /// Normalized standby microphone level (`0.0..=1.0`) from the wake-word listener.
     WakeMicLevel(f32),
     DiagnosticsReport(Box<ProbeReport>),
@@ -1432,6 +1546,7 @@ enum ActionControl {
 #[derive(Debug)]
 pub struct BarState {
     pub base_opts: Options,
+    host_desktop_mode: Option<Mode>,
     compositor: Compositor,
     layer_shell_available: bool,
     pub connection: ConnectionState,
@@ -1453,6 +1568,12 @@ pub struct BarState {
     pub wake_ready: bool,
     pub overlay: bool,
     pub live_overlay: Option<bool>,
+    pub mirror_preview: bool,
+    pub mirror_preview_starting: bool,
+    pub webos_paired_tvs: Vec<crate::backend::webos::PairedTv>,
+    pub webos_discovered_tvs: Vec<crate::backend::webos::DiscoveredTv>,
+    pub webos_pair_state: WebosPairState,
+    pub selected_webos_tv_id: Option<String>,
     pub hyprland_bindings: bool,
     pub monitors: Monitors,
     #[cfg(target_os = "linux")]
@@ -1488,6 +1609,7 @@ impl BarState {
     }
 
     fn with_compositor(opts: Options, compositor: Compositor) -> Self {
+        let host_desktop_mode = host_desktop_mode_for(opts.mode);
         let mic = opts.mic();
         let system_audio = opts.system_audio();
         let wake_word = opts.wake_word_enabled();
@@ -1498,15 +1620,30 @@ impl BarState {
         let close_to_tray = opts.close_to_tray();
         let layer_shell_available = typewriter_supported_for(opts.mode, compositor);
         let settings = SettingsEditor::from_options(&opts);
+        let webos_paired_tvs = if cfg!(test) {
+            Vec::new()
+        } else {
+            crate::backend::webos::load_paired_tvs()
+        };
+        let selected_webos_tv_id = if opts.mode == Mode::Webos {
+            opts.webos_tv_id
+                .clone()
+                .or_else(|| webos_paired_tvs.first().map(|tv| tv.id.clone()))
+        } else {
+            None
+        };
         let status_line = if wake_word {
             "Starting wake-word listener…".into()
         } else {
             String::new()
         };
+        let mut base_opts = opts;
+        base_opts.webos_tv_id = selected_webos_tv_id.clone();
         Self {
             compositor,
             layer_shell_available,
-            base_opts: opts,
+            host_desktop_mode,
+            base_opts,
             connection: ConnectionState::Disconnected,
             auth_status: AuthStatus::Unknown,
             account_editor: accounts::Editor::default(),
@@ -1526,6 +1663,12 @@ impl BarState {
             wake_ready: false,
             overlay,
             live_overlay: None,
+            mirror_preview: false,
+            mirror_preview_starting: false,
+            webos_paired_tvs,
+            webos_discovered_tvs: Vec::new(),
+            webos_pair_state: WebosPairState::Idle,
+            selected_webos_tv_id,
             hyprland_bindings,
             monitors,
             #[cfg(target_os = "linux")]
@@ -1553,6 +1696,109 @@ impl BarState {
             #[cfg(any(windows, test))]
             shortcuts: windows_shortcuts::Bindings::default(),
         }
+    }
+
+    /// Target modes selectable from the bar's target dropdown (empty in sandbox/android bars).
+    pub fn available_target_modes(&self) -> Vec<Mode> {
+        match self.host_desktop_mode {
+            Some(desktop) => vec![desktop, Mode::Ios, Mode::Webos],
+            None => Vec::new(),
+        }
+    }
+
+    /// Switch the bar's capture target while disconnected.
+    pub fn select_mode(&mut self, next: Mode) -> Option<BarAction> {
+        if self.is_active()
+            || self.base_opts.mode == next
+            || !self.available_target_modes().contains(&next)
+        {
+            return None;
+        }
+        self.base_opts.mode = next;
+        if next != Mode::Webos {
+            self.selected_webos_tv_id = None;
+            self.base_opts.webos_tv_id = None;
+        } else if self.selected_webos_tv_id.is_none() {
+            let first = self.webos_paired_tvs.first().map(|tv| tv.id.clone());
+            self.selected_webos_tv_id = first.clone();
+            self.base_opts.webos_tv_id = first;
+        }
+        self.compositor = detected_compositor(next);
+        self.layer_shell_available = typewriter_supported_for(next, self.compositor);
+        self.overlay = self.base_opts.overlay() && next != Mode::Android;
+        self.mirror_preview = false;
+        self.mirror_preview_starting = false;
+        self.live_overlay = None;
+        Some(BarAction::SetMode(next))
+    }
+
+    /// Select a specific paired LG webOS TV from the target dropdown while disconnected.
+    pub fn select_webos_tv(&mut self, tv_id: String) -> Option<BarAction> {
+        if self.is_active() {
+            return None;
+        }
+        if self.base_opts.mode == Mode::Webos
+            && self.selected_webos_tv_id.as_deref() == Some(tv_id.as_str())
+        {
+            return None;
+        }
+        self.base_opts.mode = Mode::Webos;
+        self.selected_webos_tv_id = Some(tv_id.clone());
+        self.base_opts.webos_tv_id = Some(tv_id.clone());
+        self.compositor = detected_compositor(Mode::Webos);
+        self.layer_shell_available = typewriter_supported_for(Mode::Webos, self.compositor);
+        self.overlay = self.base_opts.overlay();
+        self.mirror_preview = false;
+        self.mirror_preview_starting = false;
+        self.live_overlay = None;
+        Some(BarAction::SelectWebosTv(Some(tv_id)))
+    }
+
+    pub fn selected_webos_tv(&self) -> Option<&crate::backend::webos::PairedTv> {
+        let id = self.selected_webos_tv_id.as_deref()?;
+        self.webos_paired_tvs.iter().find(|tv| tv.id == id)
+    }
+
+    pub fn selected_target_label(&self) -> String {
+        if self.base_opts.mode == Mode::Webos {
+            if let Some(tv) = self.selected_webos_tv() {
+                return tv.name.clone();
+            }
+            return "LG TV…".into();
+        }
+        target_mode_label(self.base_opts.mode).to_owned()
+    }
+
+    /// Whether the current mode supports opening the floating live-view mirror overlay
+    /// before connecting to Skydive.
+    pub fn can_preview_mirror(&self) -> bool {
+        self.base_opts.mode.uses_mirror_overlay()
+            && !self.is_active()
+            && !self.base_opts.ios_text_only()
+    }
+
+    /// Toggle the offline floating live-view overlay for remote devices (iOS / webOS).
+    pub fn toggle_mirror_preview(&mut self) -> Option<BarAction> {
+        if self.is_active() || !self.base_opts.mode.uses_mirror_overlay() {
+            return None;
+        }
+        if self.mirror_preview || self.mirror_preview_starting {
+            self.mirror_preview = false;
+            self.mirror_preview_starting = false;
+            self.live_overlay = None;
+            return Some(BarAction::ToggleMirrorPreview);
+        }
+        if self.base_opts.ios_text_only() {
+            let msg = "Set Phone replies to window in Settings to open the live view";
+            self.status_line = msg.into();
+            self.status_tone = Tone::Warning;
+            self.push_log(LogKind::Status, msg);
+            return None;
+        }
+        self.mirror_preview_starting = true;
+        self.status_line = "Starting live view…".into();
+        self.status_tone = Tone::Info;
+        Some(BarAction::ToggleMirrorPreview)
     }
 
     /// Promote only the controls the user explicitly chose to remember.
@@ -1734,7 +1980,7 @@ impl BarState {
 
     /// Whether the Test overlay control can draw in the current mode and connection state.
     pub fn can_test_overlay(&self) -> bool {
-        self.overlay && (self.base_opts.mode != Mode::Ios || self.live_overlay.is_some())
+        self.overlay && (!self.base_opts.mode.uses_mirror_overlay() || self.live_overlay.is_some())
     }
 
     /// Toggle local overlay ink visibility without erasing drawings when a desktop overlay is live.
@@ -2627,11 +2873,90 @@ impl BarState {
                 self.windows_monitors = monitors;
             }
             BarEvent::LiveOverlay(visible) => {
-                self.live_overlay = if self.connection == ConnectionState::Disconnected {
-                    None
+                self.live_overlay =
+                    if self.connection == ConnectionState::Disconnected && !self.mirror_preview {
+                        None
+                    } else {
+                        visible
+                    };
+            }
+            BarEvent::MirrorPreview { active, starting } => {
+                self.mirror_preview = active;
+                self.mirror_preview_starting = starting;
+                if !active && !starting && self.connection == ConnectionState::Disconnected {
+                    self.live_overlay = None;
+                }
+            }
+            BarEvent::WebosPairState(pair_state) => {
+                if let Some(text) = pair_state.status_text() {
+                    self.status_line = text;
+                    self.status_tone = Tone::Info;
+                }
+                self.webos_pair_state = pair_state;
+            }
+            BarEvent::WebosDiscovered(tvs) => {
+                self.webos_pair_state = WebosPairState::Idle;
+                let msg = if tvs.is_empty() {
+                    self.base_opts.mode = Mode::Webos;
+                    self.compositor = detected_compositor(Mode::Webos);
+                    self.layer_shell_available =
+                        typewriter_supported_for(Mode::Webos, self.compositor);
+                    self.overlay = self.base_opts.overlay();
+                    "No LG TV found — enter its address in Settings".to_owned()
                 } else {
-                    visible
+                    format!("Found {} LG TVs — pick one in the target menu", tvs.len())
                 };
+                self.webos_discovered_tvs = tvs;
+                self.status_line = msg.clone();
+                self.status_tone = Tone::Warning;
+                self.push_log(LogKind::Status, msg);
+            }
+            BarEvent::WebosPaired(tv) => {
+                self.webos_pair_state = WebosPairState::Idle;
+                self.webos_discovered_tvs
+                    .retain(|d| d.id != tv.id && d.address != tv.address);
+                if let Some(existing) = self
+                    .webos_paired_tvs
+                    .iter_mut()
+                    .find(|e| e.id == tv.id || e.address == tv.address || e.url == tv.url)
+                {
+                    *existing = tv.clone();
+                } else {
+                    self.webos_paired_tvs.push(tv.clone());
+                }
+                self.base_opts.mode = Mode::Webos;
+                self.selected_webos_tv_id = Some(tv.id.clone());
+                self.base_opts.webos_tv_id = Some(tv.id.clone());
+                self.compositor = detected_compositor(Mode::Webos);
+                self.layer_shell_available = typewriter_supported_for(Mode::Webos, self.compositor);
+                self.overlay = self.base_opts.overlay();
+                let msg = format!("Paired with {}", tv.name);
+                self.status_line = msg.clone();
+                self.status_tone = Tone::Info;
+                self.push_log(LogKind::Status, msg);
+            }
+            BarEvent::WebosPairedList(tvs) => {
+                self.webos_paired_tvs = tvs;
+                if let Some(sel) = &self.selected_webos_tv_id
+                    && !self.webos_paired_tvs.iter().any(|tv| &tv.id == sel)
+                {
+                    let next = self.webos_paired_tvs.first().map(|tv| tv.id.clone());
+                    self.selected_webos_tv_id = next.clone();
+                    self.base_opts.webos_tv_id = next;
+                }
+            }
+            BarEvent::WebosPairFailed(err) => {
+                self.webos_pair_state = WebosPairState::Idle;
+                self.status_line = err.clone();
+                self.status_tone = Tone::Error;
+                self.push_log(LogKind::Error, err);
+            }
+            BarEvent::WebosPairCancelled => {
+                self.webos_pair_state = WebosPairState::Idle;
+                let msg = "TV pairing canceled".to_owned();
+                self.status_line = msg.clone();
+                self.status_tone = Tone::Info;
+                self.push_log(LogKind::Status, msg);
             }
             BarEvent::WakeMicLevel(level) => {
                 if !self.is_active() {
@@ -2922,6 +3247,208 @@ struct PreviewOverlay {
     screen: Screen,
 }
 
+struct MirrorPreview {
+    mode: Mode,
+    overlay: bool,
+    ios_view: IosView,
+    shared_renderer: Arc<Mutex<Option<(Renderer, Screen)>>>,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<Option<Backend>>,
+}
+
+impl MirrorPreview {
+    fn renderer_and_screen(&self) -> Option<(Renderer, Screen)> {
+        self.shared_renderer.lock().unwrap().clone()
+    }
+}
+
+fn start_mirror_preview(
+    preview_opts: Options,
+    events: &mpsc::UnboundedSender<BarEvent>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+) -> MirrorPreview {
+    let mode = preview_opts.mode;
+    let overlay = preview_opts.overlay();
+    let ios_view = preview_opts.ios_view();
+    let shared_renderer: Arc<Mutex<Option<(Renderer, Screen)>>> = Arc::new(Mutex::new(None));
+    let shared_clone = shared_renderer.clone();
+    let cancel = CancellationToken::new();
+    let cancel_child = cancel.clone();
+    let events_clone = events.clone();
+    let repaint_clone = repaint.clone();
+
+    emit(
+        events,
+        repaint,
+        BarEvent::MirrorPreview {
+            active: false,
+            starting: true,
+        },
+    );
+
+    let task = tokio::spawn(async move {
+        let opened = tokio::select! {
+            biased;
+            _ = cancel_child.cancelled() => return None,
+            opened = Backend::open(&preview_opts) => opened,
+        };
+        let backend = match opened {
+            Ok(backend) => backend,
+            Err(e) => {
+                emit_session(
+                    &events_clone,
+                    &repaint_clone,
+                    SessionEvent::Log(format!("Live view error: {e:#}")),
+                );
+                emit_session(
+                    &events_clone,
+                    &repaint_clone,
+                    SessionEvent::Status {
+                        text: format!("Live view failed: {e}"),
+                        tone: Tone::Error,
+                    },
+                );
+                emit(
+                    &events_clone,
+                    &repaint_clone,
+                    BarEvent::MirrorPreview {
+                        active: false,
+                        starting: false,
+                    },
+                );
+                return None;
+            }
+        };
+        if let Some(renderer) = backend.renderer.clone() {
+            *shared_clone.lock().unwrap() = Some((renderer, backend.screen));
+        }
+        emit(
+            &events_clone,
+            &repaint_clone,
+            BarEvent::MirrorPreview {
+                active: true,
+                starting: false,
+            },
+        );
+        emit(
+            &events_clone,
+            &repaint_clone,
+            BarEvent::LiveOverlay(backend.renderer.as_ref().map(|_| true)),
+        );
+        emit_session(
+            &events_clone,
+            &repaint_clone,
+            SessionEvent::Status {
+                text: "Live view active (not connected to Skydive)".into(),
+                tone: Tone::Info,
+            },
+        );
+
+        let fps = preview_opts.fps().clamp(1.0, 10.0);
+        let mut ticker = tokio::time::interval(Duration::from_secs_f64(1.0 / fps));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut window_closed = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel_child.cancelled() => break,
+                _ = ticker.tick() => {
+                    if !backend.mirror_window_open() {
+                        window_closed = true;
+                        break;
+                    }
+                    if let Err(err) = backend.capture.jpeg().await {
+                        eprintln!("[MIRROR] Preview frame failed: {err:#}");
+                    }
+                }
+            }
+        }
+        *shared_clone.lock().unwrap() = None;
+        if window_closed {
+            emit(
+                &events_clone,
+                &repaint_clone,
+                BarEvent::MirrorPreview {
+                    active: false,
+                    starting: false,
+                },
+            );
+            emit(&events_clone, &repaint_clone, BarEvent::LiveOverlay(None));
+            emit_session(
+                &events_clone,
+                &repaint_clone,
+                SessionEvent::Status {
+                    text: "Live view closed".into(),
+                    tone: Tone::Info,
+                },
+            );
+            return None;
+        }
+        Some(backend)
+    });
+
+    MirrorPreview {
+        mode,
+        overlay,
+        ios_view,
+        shared_renderer,
+        cancel,
+        task,
+    }
+}
+
+async fn stop_mirror_preview(
+    mirror_preview: &mut Option<MirrorPreview>,
+    events: &mpsc::UnboundedSender<BarEvent>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+) {
+    if let Some(mp) = mirror_preview.take() {
+        mp.cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), mp.task).await;
+        emit(
+            events,
+            repaint,
+            BarEvent::MirrorPreview {
+                active: false,
+                starting: false,
+            },
+        );
+        emit(events, repaint, BarEvent::LiveOverlay(None));
+    }
+}
+
+async fn take_mirror_preview_backend(
+    mirror_preview: &mut Option<MirrorPreview>,
+    session_opts: &Options,
+    events: &mpsc::UnboundedSender<BarEvent>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+) -> Option<Backend> {
+    let mp = mirror_preview.take()?;
+    let compatible = mp.mode == session_opts.mode
+        && mp.overlay == session_opts.overlay()
+        && mp.ios_view == session_opts.ios_view()
+        && !session_opts.ios_text_only();
+    mp.cancel.cancel();
+    let backend = tokio::time::timeout(Duration::from_secs(3), mp.task)
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .flatten();
+    emit(
+        events,
+        repaint,
+        BarEvent::MirrorPreview {
+            active: false,
+            starting: false,
+        },
+    );
+    let backend = backend.filter(|b| compatible && b.mirror_window_open())?;
+    if let Some(renderer) = &backend.renderer {
+        let _ = renderer.reset().await;
+    }
+    Some(backend)
+}
+
 async fn clear_preview(preview: &mut Option<PreviewOverlay>) {
     if let Some(p) = preview.as_ref() {
         let _ = p
@@ -3003,7 +3530,7 @@ impl DriverPrefs {
     fn session_options(&self, base_opts: &Options, prompt: Option<String>, mic: bool) -> Options {
         let mut session_opts = base_opts.clone();
         session_opts.set_mic(mic);
-        session_opts.set_system_audio(self.system_audio);
+        session_opts.set_system_audio(self.system_audio && system_audio_supported(base_opts.mode));
         session_opts.set_overlay(self.overlay);
         session_opts.set_share_hyprland_bindings(self.hyprland_bindings);
         session_opts.set_monitors(self.monitors.clone());
@@ -3019,6 +3546,7 @@ impl DriverPrefs {
 
 fn start_session(
     session_opts: Options,
+    prebuilt_backend: Option<Backend>,
     trace: &Trace,
     events: &mpsc::UnboundedSender<BarEvent>,
     repaint: &Arc<Mutex<Option<egui::Context>>>,
@@ -3071,10 +3599,13 @@ fn start_session(
             &repaint_clone,
             SessionEvent::State(ConnectionState::Connecting),
         );
-        let opened = tokio::select! {
-            biased;
-            _ = cancel_child.cancelled() => return,
-            opened = Backend::open(&session_opts) => opened,
+        let opened = match prebuilt_backend {
+            Some(backend) => Ok(backend),
+            None => tokio::select! {
+                biased;
+                _ = cancel_child.cancelled() => return,
+                opened = Backend::open(&session_opts) => opened,
+            },
         };
         let backend = match opened {
             Ok(backend) => backend,
@@ -3190,6 +3721,44 @@ fn spawn_auth_probe(
     })
 }
 
+async fn run_webos_pair_task(
+    target: crate::backend::webos::DiscoveredTv,
+    cancel: CancellationToken,
+    events: mpsc::UnboundedSender<BarEvent>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
+) {
+    let tv_name = target.name.clone();
+    let tx_prog = events.clone();
+    let wake_prog = repaint.clone();
+    let state_dir = crate::config::default_state_dir();
+    match crate::backend::webos::pair_tv(target, state_dir, cancel.clone(), move |progress| {
+        let state = match progress {
+            crate::backend::webos::PairProgress::Connecting => WebosPairState::Pairing {
+                tv_name: tv_name.clone(),
+                remaining_secs: None,
+            },
+            crate::backend::webos::PairProgress::WaitingForAccept { remaining_secs } => {
+                WebosPairState::Pairing {
+                    tv_name: tv_name.clone(),
+                    remaining_secs: Some(remaining_secs),
+                }
+            }
+            crate::backend::webos::PairProgress::Paired(_) => WebosPairState::Idle,
+        };
+        emit(&tx_prog, &wake_prog, BarEvent::WebosPairState(state));
+    })
+    .await
+    {
+        Ok(paired) => emit(&events, &repaint, BarEvent::WebosPaired(paired)),
+        Err(_) if cancel.is_cancelled() => emit(&events, &repaint, BarEvent::WebosPairCancelled),
+        Err(e) => emit(
+            &events,
+            &repaint,
+            BarEvent::WebosPairFailed(format!("{e:#}")),
+        ),
+    }
+}
+
 fn spawn_driver(
     runtime: &Handle,
     mut base_opts: Options,
@@ -3206,6 +3775,8 @@ fn spawn_driver(
         let mut auth_probe: Option<tokio::task::JoinHandle<()>> =
             Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
         let mut preview: Option<PreviewOverlay> = None;
+        let mut mirror_preview: Option<MirrorPreview> = None;
+        let mut webos_pair_cancel: Option<CancellationToken> = None;
         let mut wake_cfg = base_opts.wake_config();
         let mut wake: Option<WakeHandle> = None;
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
@@ -3365,8 +3936,16 @@ fn spawn_driver(
                                     },
                                 );
                                 let session_opts = prefs.wake_session_options(&base_opts);
+                                let reused = take_mirror_preview_backend(
+                                    &mut mirror_preview,
+                                    &session_opts,
+                                    &events,
+                                    &repaint,
+                                )
+                                .await;
                                 active = start_session(
                                     session_opts,
+                                    reused,
                                     &trace,
                                     &events,
                                     &repaint,
@@ -3382,7 +3961,10 @@ fn spawn_driver(
                                 if wake_cfg.chimes {
                                     play_chime(Chime::Stop, base_opts.speaker_device());
                                 }
-                                stop_active(&mut active).await;
+                                if let Some(cancel) = webos_pair_cancel.take() {
+                                cancel.cancel();
+                            }
+                            stop_active(&mut active).await;
                                 prefs.on_session_disconnected();
                                 drop_preview(&mut preview).await;
                                 if let Some(w) = &wake {
@@ -3428,14 +4010,25 @@ fn spawn_driver(
                             prefs.hyprland_bindings = hyprland_bindings;
                             prefs.monitors = monitors;
                             prefs.set_session_context(session_context);
+                            if let Some(cancel) = webos_pair_cancel.take() {
+                                cancel.cancel();
+                            }
                             stop_active(&mut active).await;
                             drop_preview(&mut preview).await;
                             if let Some(w) = &wake {
                                 w.set_phase(WakePhase::Active);
                             }
                             let session_opts = prefs.session_options(&base_opts, prompt, mic);
+                            let reused = take_mirror_preview_backend(
+                                &mut mirror_preview,
+                                &session_opts,
+                                &events,
+                                &repaint,
+                            )
+                            .await;
                             active = start_session(
                                 session_opts,
+                                reused,
                                 &trace,
                                 &events,
                                 &repaint,
@@ -3531,6 +4124,157 @@ fn spawn_driver(
                                 ));
                             }
                         }
+                        BarAction::SetMode(mode) => {
+                            if active.is_none() {
+                                stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                                if let Some(cancel) = webos_pair_cancel.take() {
+                                    cancel.cancel();
+                                }
+                                base_opts.mode = mode;
+                                if mode != Mode::Webos {
+                                    base_opts.webos_tv_id = None;
+                                }
+                                prefs.overlay = base_opts.overlay() && mode != Mode::Android;
+                            }
+                        }
+                        BarAction::SelectWebosTv(tv_id) => {
+                            if active.is_none() {
+                                stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                                base_opts.mode = Mode::Webos;
+                                base_opts.webos_tv_id = tv_id;
+                                prefs.overlay = base_opts.overlay();
+                            }
+                        }
+                        BarAction::WebosDiscover => {
+                            if active.is_some() {
+                                continue;
+                            }
+                            stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                            if let Some(prev) = webos_pair_cancel.take() {
+                                prev.cancel();
+                            }
+                            let cancel = CancellationToken::new();
+                            webos_pair_cancel = Some(cancel.clone());
+                            let tx = events.clone();
+                            let wake_ui = repaint.clone();
+                            tokio::spawn(async move {
+                                emit(&tx, &wake_ui, BarEvent::WebosPairState(WebosPairState::Discovering));
+                                match crate::backend::webos::discover_tvs(cancel.clone()).await {
+                                    Ok(tvs) if tvs.len() == 1 => {
+                                        let target = tvs.into_iter().next().unwrap();
+                                        run_webos_pair_task(target, cancel, tx, wake_ui).await;
+                                    }
+                                    Ok(tvs) => {
+                                        emit(&tx, &wake_ui, BarEvent::WebosDiscovered(tvs));
+                                    }
+                                    Err(_) if cancel.is_cancelled() => {
+                                        emit(&tx, &wake_ui, BarEvent::WebosPairCancelled);
+                                    }
+                                    Err(e) => {
+                                        emit(&tx, &wake_ui, BarEvent::WebosPairFailed(format!("{e:#}")));
+                                    }
+                                }
+                            });
+                        }
+                        BarAction::WebosPair(target) => {
+                            if active.is_some() {
+                                continue;
+                            }
+                            stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                            if let Some(prev) = webos_pair_cancel.take() {
+                                prev.cancel();
+                            }
+                            let cancel = CancellationToken::new();
+                            webos_pair_cancel = Some(cancel.clone());
+                            let tx = events.clone();
+                            let wake_ui = repaint.clone();
+                            tokio::spawn(async move {
+                                run_webos_pair_task(target, cancel, tx, wake_ui).await;
+                            });
+                        }
+                        BarAction::WebosCancelPair => {
+                            if let Some(cancel) = webos_pair_cancel.take() {
+                                cancel.cancel();
+                            }
+                            emit(&events, &repaint, BarEvent::WebosPairCancelled);
+                        }
+                        BarAction::WebosForgetTv(tv_id) => {
+                            if active.is_some() {
+                                continue;
+                            }
+                            stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                            match crate::backend::webos::forget_paired_tv(&tv_id) {
+                                Ok(_) => {
+                                    let tvs = crate::backend::webos::load_paired_tvs();
+                                    if base_opts.webos_tv_id.as_deref() == Some(tv_id.as_str()) {
+                                        base_opts.webos_tv_id = tvs.first().map(|t| t.id.clone());
+                                    }
+                                    emit(&events, &repaint, BarEvent::WebosPairedList(tvs));
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Status {
+                                            text: "Forgot paired LG TV".into(),
+                                            tone: Tone::Info,
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    emit(
+                                        &events,
+                                        &repaint,
+                                        BarEvent::WebosPairFailed(format!("Could not forget TV: {e:#}")),
+                                    );
+                                }
+                            }
+                        }
+                        BarAction::ToggleMirrorPreview => {
+                            if active.is_some() || !base_opts.mode.uses_mirror_overlay() {
+                                continue;
+                            }
+                            if mirror_preview
+                                .as_ref()
+                                .is_some_and(|mp| !mp.task.is_finished())
+                            {
+                                stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Status {
+                                        text: "Live view stopped".into(),
+                                        tone: Tone::Info,
+                                    },
+                                );
+                            } else {
+                                stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
+                                drop_preview(&mut preview).await;
+                                let mut preview_opts = prefs.session_options(&base_opts, None, false);
+                                preview_opts.set_overlay(true);
+                                if preview_opts.ios_text_only() {
+                                    emit(
+                                        &events,
+                                        &repaint,
+                                        BarEvent::MirrorPreview {
+                                            active: false,
+                                            starting: false,
+                                        },
+                                    );
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log(
+                                            "Set Phone replies to window in Settings to open the live view".into(),
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                mirror_preview = Some(start_mirror_preview(
+                                    preview_opts,
+                                    &events,
+                                    &repaint,
+                                ));
+                            }
+                        }
                         BarAction::SetMic(enabled) => {
                             if let Some(session) = &active
                                 && session.has_mic
@@ -3548,6 +4292,44 @@ fn spawn_driver(
                                     .is_err()
                                 {
                                     emit(&events, &repaint, BarEvent::LiveOverlay(None));
+                                }
+                            } else if let Some((renderer, _)) =
+                                mirror_preview.as_ref().and_then(MirrorPreview::renderer_and_screen)
+                            {
+                                match renderer.set_visible(visible).await {
+                                    Ok(()) => {
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::OverlayVisible(visible),
+                                        );
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::Status {
+                                                text: if visible {
+                                                    "Overlay ink shown".into()
+                                                } else {
+                                                    "Overlay ink hidden".into()
+                                                },
+                                                tone: Tone::Info,
+                                            },
+                                        );
+                                    }
+                                    Err(e) => {
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::OverlayVisible(!visible),
+                                        );
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::Log(format!(
+                                                "Overlay visibility failed: {e:#}"
+                                            )),
+                                        );
+                                    }
                                 }
                             } else if let Some(p) = &preview {
                                 match p.renderer.set_visible(visible).await {
@@ -3591,10 +4373,14 @@ fn spawn_driver(
                         }
                         BarAction::Disconnect | BarAction::EmergencyStop => {
                             let had_active = active.is_some();
+                            if let Some(cancel) = webos_pair_cancel.take() {
+                                cancel.cancel();
+                            }
                             stop_active(&mut active).await;
                             if had_active {
                                 prefs.on_session_disconnected();
                             }
+                            stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
                             drop_preview(&mut preview).await;
                             if let Some(w) = &wake {
                                 w.set_phase(WakePhase::Standby);
@@ -3805,6 +4591,31 @@ fn spawn_driver(
                                 }
                                 continue;
                             }
+                            if let Some((renderer, screen)) =
+                                mirror_preview.as_ref().and_then(MirrorPreview::renderer_and_screen)
+                            {
+                                let _ = renderer.set_visible(true).await;
+                                let _ = renderer
+                                    .status("freefall Live View Overlay Test", Tone::Info)
+                                    .await;
+                                if let Err(e) = demo::draw_sample_overlay(&renderer, screen).await {
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log(format!("Overlay test failed: {e:#}")),
+                                    );
+                                } else {
+                                    emit(&events, &repaint, BarEvent::LiveOverlay(Some(true)));
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log(
+                                            "Rendered sample ink over live view overlay".into(),
+                                        ),
+                                    );
+                                }
+                                continue;
+                            }
                             if preview.is_none() {
                                 let mut preview_opts = base_opts.clone();
                                 preview_opts.set_overlay(overlay);
@@ -3866,6 +4677,15 @@ fn spawn_driver(
                         BarAction::ClearOverlay => {
                             if let Some(session) = &active {
                                 let _ = session.control.send(ControlCommand::ClearOverlay).await;
+                            }
+                            if let Some((renderer, _)) =
+                                mirror_preview.as_ref().and_then(MirrorPreview::renderer_and_screen)
+                            {
+                                let _ = renderer
+                                    .apply(&json!({"type": "annotations.clear"}))
+                                    .await;
+                                let _ = renderer.status("", Tone::Info).await;
+                                let _ = renderer.set_visible(true).await;
                             }
                             clear_preview(&mut preview).await;
                             emit_session(&events, &repaint, SessionEvent::Cleared);
@@ -4169,7 +4989,11 @@ fn spawn_driver(
                             if let Some(w) = wake.take() {
                                 w.stop().await;
                             }
+                            if let Some(cancel) = webos_pair_cancel.take() {
+                                cancel.cancel();
+                            }
                             stop_active(&mut active).await;
+                            stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
                             drop_preview(&mut preview).await;
                             break;
                         }
@@ -4188,6 +5012,7 @@ fn spawn_driver(
             w.stop().await;
         }
         stop_active(&mut active).await;
+        stop_mirror_preview(&mut mirror_preview, &events, &repaint).await;
         drop_preview(&mut preview).await;
         crate::usage::finish_checks(&usage_cancel, &mut usage_checks).await;
     })
@@ -4460,6 +5285,7 @@ impl BarApp {
     /// The pill stays one row high for ordinary replies and shows only warnings and errors.
     fn status_needs_attention(&self, now: Instant) -> bool {
         self.state.double_escape.armed_at(now)
+            || self.state.webos_pair_state.is_busy()
             || (!self.state.status_line.is_empty()
                 && matches!(self.state.status_tone, Tone::Warning | Tone::Error))
     }
@@ -5122,7 +5948,15 @@ impl BarApp {
         } else {
             hint
         };
-        let resp = button(ui, &label, tint, lead, true, ButtonSpec::GHOST).on_hover_text(hint);
+        let lead_width = if matches!(lead, Lead::None) {
+            0.0
+        } else {
+            LEAD_SIZE + LEAD_GAP
+        };
+        let spec = ButtonSpec::GHOST;
+        let room = ui.available_width() - lead_width - spec.pad * 2.0;
+        let label = elide_to_width(ui, &label, spec.font, room)?;
+        let resp = button(ui, &label, tint, lead, true, spec).on_hover_text(hint);
         if resp.clicked() {
             self.state.settings.tab = SettingsTab::Account;
             self.set_pane(ui.ctx(), Some(BarPane::Settings));
@@ -5392,15 +6226,128 @@ impl BarApp {
             let (status, color) = self.header_status();
             let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 3.0, color);
-            let mut drag_left = ui
-                .label(RichText::new(status).size(12.0).color(color))
-                .on_hover_text(if self.state.local_input {
-                    "Desktop actions resume after you stop using the mouse and keyboard"
-                } else {
-                    self.mode_badge()
-                })
-                .rect
-                .right();
+            let targets = self.state.available_target_modes();
+            let mut drag_left = dot.right();
+            // When idle the status is only the mode, which the target dropdown already shows.
+            if targets.is_empty() || status != self.mode_badge() {
+                drag_left = ui
+                    .label(RichText::new(status).size(12.0).color(color))
+                    .on_hover_text(if self.state.local_input {
+                        "Desktop actions resume after you stop using the mouse and keyboard"
+                    } else {
+                        self.mode_badge()
+                    })
+                    .rect
+                    .right();
+            }
+            if !targets.is_empty() {
+                let idle = !self.state.is_active();
+                let selected_label = self.state.selected_target_label();
+                let paired_tvs = self.state.webos_paired_tvs.clone();
+                let discovered_tvs = self.state.webos_discovered_tvs.clone();
+                let current_mode = self.state.base_opts.mode;
+                let current_tv_id = self.state.selected_webos_tv_id.clone();
+                let mut chosen_action: Option<BarAction> = None;
+                let mut chosen_mode: Option<Mode> = None;
+                let mut chosen_tv_id: Option<String> = None;
+                let combo = ui
+                    .add_enabled_ui(idle, |ui| {
+                        egui::ComboBox::from_id_salt("bar_target_mode")
+                            .width(96.0)
+                            .selected_text(
+                                RichText::new(&selected_label).size(12.0).color(if idle {
+                                    p.text
+                                } else {
+                                    p.muted
+                                }),
+                            )
+                            .show_ui(ui, |ui| {
+                                for mode in targets.iter().copied().filter(|m| *m != Mode::Webos) {
+                                    if ui
+                                        .selectable_label(
+                                            current_mode == mode,
+                                            target_mode_label(mode),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen_mode = Some(mode);
+                                    }
+                                }
+                                if paired_tvs.is_empty() {
+                                    if discovered_tvs.is_empty() {
+                                        if ui
+                                            .selectable_label(current_mode == Mode::Webos, "LG TV…")
+                                            .clicked()
+                                        {
+                                            chosen_action = Some(BarAction::WebosDiscover);
+                                        }
+                                    } else {
+                                        for tv in &discovered_tvs {
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    format!("Pair: {}", tv.name),
+                                                )
+                                                .clicked()
+                                            {
+                                                chosen_action =
+                                                    Some(BarAction::WebosPair(tv.clone()));
+                                            }
+                                        }
+                                        if ui.selectable_label(false, "Search again…").clicked() {
+                                            chosen_action = Some(BarAction::WebosDiscover);
+                                        }
+                                    }
+                                } else {
+                                    for tv in &paired_tvs {
+                                        let is_selected = current_mode == Mode::Webos
+                                            && current_tv_id.as_deref() == Some(tv.id.as_str());
+                                        if ui.selectable_label(is_selected, &tv.name).clicked() {
+                                            chosen_tv_id = Some(tv.id.clone());
+                                        }
+                                    }
+                                    for tv in &discovered_tvs {
+                                        if !paired_tvs
+                                            .iter()
+                                            .any(|p| p.id == tv.id || p.address == tv.address)
+                                            && ui
+                                                .selectable_label(
+                                                    false,
+                                                    format!("Pair: {}", tv.name),
+                                                )
+                                                .clicked()
+                                        {
+                                            chosen_action = Some(BarAction::WebosPair(tv.clone()));
+                                        }
+                                    }
+                                }
+                            })
+                    })
+                    .inner
+                    .response
+                    .on_hover_text(if idle {
+                        "Choose capture target (desktop, iPhone, or paired LG TV)"
+                    } else {
+                        "Disconnect before switching targets"
+                    });
+                drag_left = combo.rect.right();
+                if let Some(mode) = chosen_mode
+                    && let Some(action) = self.state.select_mode(mode)
+                {
+                    self.dispatch(action);
+                } else if let Some(tv_id) = chosen_tv_id
+                    && let Some(action) = self.state.select_webos_tv(tv_id)
+                {
+                    self.dispatch(action);
+                } else if let Some(action) = chosen_action {
+                    if matches!(action, BarAction::WebosDiscover) {
+                        self.state.webos_pair_state = WebosPairState::Discovering;
+                        self.state.status_line = "Searching for LG TVs…".into();
+                        self.state.status_tone = Tone::Info;
+                    }
+                    self.dispatch(action);
+                }
+            }
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let (label, tint) = if self.state.session_context_dirty() {
                     ("Context modified", p.warning_tint())
@@ -5526,14 +6473,41 @@ impl BarApp {
                 !session_running && overlay_supported,
                 false,
             )
-            .on_hover_text(if self.state.base_opts.mode == Mode::Ios {
-                "Show Skydive's drawings and replies on this computer"
+            .on_hover_text(if self.state.base_opts.mode.uses_mirror_overlay() {
+                "Show Skydive's drawings and replies in the floating live view on this computer"
             } else if actions {
                 "Click-through desktop ink overlay and configured @ff actions"
             } else {
                 "Click-through desktop ink overlay"
             });
             prefs_changed |= overlay_btn.clicked();
+
+            if self.state.base_opts.mode.uses_mirror_overlay() {
+                let mut live_view =
+                    self.state.mirror_preview || self.state.mirror_preview_starting;
+                let can_preview = self.state.can_preview_mirror();
+                let preview_btn = toggle_chip(
+                    ui,
+                    &p,
+                    &mut live_view,
+                    "Live view",
+                    can_preview,
+                    self.state.mirror_preview_starting,
+                )
+                .on_hover_text(if session_running {
+                    "Live view is active while connected"
+                } else if self.state.base_opts.ios_text_only() {
+                    "Set Phone replies to window in Settings to preview the live screen"
+                } else {
+                    "Show a floating, pinned live view of what Skydive sees without starting a session"
+                });
+                if can_preview
+                    && preview_btn.clicked()
+                    && let Some(action) = self.state.toggle_mirror_preview()
+                {
+                    self.dispatch(action);
+                }
+            }
 
             if self.state.base_opts.mode == Mode::Linux
                 && self.state.compositor == Compositor::Hyprland
@@ -5598,11 +6572,11 @@ impl BarApp {
                     can_test,
                     ButtonSpec::CHIP,
                 );
-                let test_hint = if self.state.base_opts.mode == Mode::Ios {
+                let test_hint = if self.state.base_opts.mode.uses_mirror_overlay() {
                     if can_test {
-                        "Draw a sample box and label on the active phone mirror window"
+                        "Draw a sample box and label on the active live view overlay"
                     } else {
-                        "Connect with Phone replies set to window to test drawings"
+                        "Open Live view or connect (with Phone replies set to window) to test drawings"
                     }
                 } else {
                     "Draw a local sample click-through ink box & label"
@@ -5730,6 +6704,19 @@ impl BarApp {
                     if let Some(status) = self.status_text(now) {
                         Self::show_status(ui, status);
                     }
+                    if self.state.webos_pair_state.is_busy()
+                        && button(
+                            ui,
+                            "Cancel",
+                            p.ghost_tint(),
+                            Lead::None,
+                            true,
+                            ButtonSpec::GHOST,
+                        )
+                        .clicked()
+                    {
+                        self.dispatch(BarAction::WebosCancelPair);
+                    }
                 });
             });
         });
@@ -5750,7 +6737,7 @@ impl BarApp {
         let mut inject_clicked = false;
         let mut promote_clicked = false;
         let mut save_task_memory = None;
-        if !self.state.base_opts.mode.is_mobile()
+        if !self.state.base_opts.mode.is_remote()
             && self.state.connection == ConnectionState::Disconnected
             && !self.state.sign_in.is_in_progress()
         {
@@ -5775,7 +6762,7 @@ impl BarApp {
                             .strong()
                             .color(p.text),
                     );
-                    if !self.state.base_opts.mode.is_mobile() {
+                    if !self.state.base_opts.mode.is_remote() {
                         let cli_override = self.state.base_opts.task_memory_cli_override();
                         let editable = !self.state.is_active() && cli_override.is_none();
                         let mut enabled = self.state.base_opts.task_memory_enabled();
@@ -6301,7 +7288,7 @@ impl BarApp {
     ) {
         let typewriter_supported = self.state.typewriter_supported();
         let is_windows_mode = self.state.base_opts.mode == Mode::Windows;
-        let show_task_memory = !self.state.base_opts.mode.is_mobile();
+        let show_task_memory = !self.state.base_opts.mode.is_remote();
         let windows_monitors = self.state.windows_monitors.clone();
         ui.horizontal_wrapped(|ui| {
             row_label(ui, p, "Bar");
@@ -6346,6 +7333,11 @@ impl BarApp {
                 self.apply_saved_config(ui.ctx(), &cfg);
             }
         });
+        let webos_mode = self.state.base_opts.mode == Mode::Webos;
+        let webos_idle = !self.state.is_active();
+        let webos_pair_busy = self.state.webos_pair_state.is_busy();
+        let webos_paired_tv = self.state.selected_webos_tv().cloned();
+        let mut webos_action: Option<BarAction> = None;
         let s = &mut self.state.settings;
 
         // Theme + Reasoning effort
@@ -6625,6 +7617,218 @@ impl BarApp {
                     }
                 });
             });
+
+            #[cfg(target_os = "linux")]
+            ui.horizontal(|ui| {
+                row_label(ui, p, "Phone link");
+                segmented(ui, p, |ui| {
+                    for (usb, label, hint) in [
+                        (
+                            None,
+                            "auto",
+                            "Use configured WDA URL if set, otherwise detect local WDA or auto-start over USB",
+                        ),
+                        (
+                            Some(true),
+                            "USB",
+                            "Automatically start go-ios tunnel, WebDriverAgent, and local USB forwards on Connect",
+                        ),
+                        (
+                            Some(false),
+                            "URL",
+                            "Connect directly to the WDA URL below without starting USB helpers",
+                        ),
+                    ] {
+                        let tint = if s.ios_usb == usb {
+                            p.segment_on()
+                        } else {
+                            p.segment_off()
+                        };
+                        if button(ui, label, tint, Lead::None, true, ButtonSpec::SEGMENT)
+                            .on_hover_text(hint)
+                            .clicked()
+                            && s.ios_usb != usb
+                        {
+                            s.ios_usb = usb;
+                            *save_immediate = true;
+                        }
+                    }
+                });
+            });
+
+            #[cfg(target_os = "linux")]
+            if s.ios_usb != Some(false) {
+                ui.horizontal(|ui| {
+                    row_label(ui, p, "WDA bundle ID");
+                    let resp = ui
+                        .add_sized(
+                            Vec2::new(340.0, 24.0),
+                            TextEdit::singleline(&mut s.ios_wda_bundle_id)
+                                .font(FontId::proportional(12.5))
+                                .hint_text(
+                                    RichText::new("Auto-detect WebDriverAgentRunner")
+                                        .color(p.faint),
+                                ),
+                        )
+                        .on_hover_text(
+                            "Optional signed WebDriverAgent runner bundle ID on the iPhone; leave blank to auto-detect",
+                        );
+                    if resp.changed() {
+                        *mark_debounced = true;
+                    }
+                    if resp.lost_focus() && s.dirty_since.is_some() {
+                        *save_immediate = true;
+                    }
+                });
+            }
+
+            if s.ios_usb != Some(true) {
+                ui.horizontal(|ui| {
+                    row_label(ui, p, "WDA URL");
+                    let resp = ui
+                        .add_sized(
+                            Vec2::new(340.0, 24.0),
+                            TextEdit::singleline(&mut s.ios_wda_url)
+                                .font(FontId::proportional(12.5))
+                                .hint_text(RichText::new("http://127.0.0.1:8100").color(p.faint)),
+                        )
+                        .on_hover_text(
+                            "WebDriverAgent HTTP base URL (leave blank for default/auto)",
+                        );
+                    if resp.changed() {
+                        *mark_debounced = true;
+                    }
+                    if resp.lost_focus() && s.dirty_since.is_some() {
+                        *save_immediate = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    row_label(ui, p, "MJPEG URL");
+                    let resp = ui
+                        .add_sized(
+                            Vec2::new(340.0, 24.0),
+                            TextEdit::singleline(&mut s.ios_mjpeg_url)
+                                .font(FontId::proportional(12.5))
+                                .hint_text(
+                                    RichText::new("Auto (port 9100) or \"off\"").color(p.faint),
+                                ),
+                        )
+                        .on_hover_text(
+                            "Optional WebDriverAgent MJPEG stream URL, or \"off\" to use /screenshot",
+                        );
+                    if resp.changed() {
+                        *mark_debounced = true;
+                    }
+                    if resp.lost_focus() && s.dirty_since.is_some() {
+                        *save_immediate = true;
+                    }
+                });
+            }
+        }
+
+        if webos_mode {
+            ui.horizontal(|ui| {
+                row_label(ui, p, "LG TV");
+                if let Some(tv) = &webos_paired_tv {
+                    ui.label(RichText::new(&tv.name).size(12.5).color(p.text));
+                    if button(
+                        ui,
+                        "Forget TV",
+                        p.ghost_tint(),
+                        Lead::None,
+                        webos_idle && !webos_pair_busy,
+                        ButtonSpec::GHOST,
+                    )
+                    .on_hover_text("Remove saved pairing key and certificate pin for this TV")
+                    .clicked()
+                    {
+                        webos_action = Some(BarAction::WebosForgetTv(tv.id.clone()));
+                    }
+                } else {
+                    ui.label(RichText::new("Not paired").size(12.5).color(p.muted));
+                }
+                if button(
+                    ui,
+                    "Find TVs",
+                    p.secondary_tint(),
+                    Lead::None,
+                    webos_idle && !webos_pair_busy,
+                    ButtonSpec::CHIP,
+                )
+                .on_hover_text("Scan the local network for LG webOS TVs to pair")
+                .clicked()
+                {
+                    webos_action = Some(BarAction::WebosDiscover);
+                }
+            });
+            ui.horizontal(|ui| {
+                row_label(ui, p, "TV address");
+                let resp = ui
+                    .add_sized(
+                        Vec2::new(260.0, 24.0),
+                        TextEdit::singleline(&mut s.webos_url)
+                            .font(FontId::proportional(12.5))
+                            .hint_text(
+                                RichText::new("Optional IP, e.g. 192.168.0.67").color(p.faint),
+                            ),
+                    )
+                    .on_hover_text(
+                        "Optional LG webOS TV IP or hostname if automatic discovery cannot find it",
+                    );
+                if resp.changed() {
+                    *mark_debounced = true;
+                }
+                if resp.lost_focus() && s.dirty_since.is_some() {
+                    *save_immediate = true;
+                }
+                let can_pair_manual =
+                    webos_idle && !webos_pair_busy && !s.webos_url.trim().is_empty();
+                if button(
+                    ui,
+                    "Pair",
+                    p.secondary_tint(),
+                    Lead::None,
+                    can_pair_manual,
+                    ButtonSpec::CHIP,
+                )
+                .on_hover_text("Pair directly with the TV at this address")
+                .clicked()
+                    && let Ok(target) = crate::backend::webos::manual_discovered_tv(&s.webos_url)
+                {
+                    webos_action = Some(BarAction::WebosPair(target));
+                }
+            });
+            ui.horizontal(|ui| {
+                row_label(ui, p, "TV toasts");
+                segmented(ui, p, |ui| {
+                    for (enabled, label, hint) in [
+                        (
+                            true,
+                            "on",
+                            "Show brief Skydive text1 replies as native LG TV toast notifications",
+                        ),
+                        (
+                            false,
+                            "off",
+                            "Show replies only in the computer mirror window (no TV popups)",
+                        ),
+                    ] {
+                        let tint = if s.webos_toasts == enabled {
+                            p.segment_on()
+                        } else {
+                            p.segment_off()
+                        };
+                        if button(ui, label, tint, Lead::None, true, ButtonSpec::SEGMENT)
+                            .on_hover_text(hint)
+                            .clicked()
+                            && s.webos_toasts != enabled
+                        {
+                            s.webos_toasts = enabled;
+                            *save_immediate = true;
+                        }
+                    }
+                });
+            });
         }
 
         #[cfg(target_os = "linux")]
@@ -6833,6 +8037,14 @@ impl BarApp {
         }
         if ctx_resp.lost_focus() && s.dirty_since.is_some() {
             *save_immediate = true;
+        }
+        if let Some(action) = webos_action {
+            if matches!(action, BarAction::WebosDiscover) {
+                self.state.webos_pair_state = WebosPairState::Discovering;
+                self.state.status_line = "Searching for LG TVs…".into();
+                self.state.status_tone = Tone::Info;
+            }
+            self.dispatch(action);
         }
 
         // Updates row
@@ -7804,6 +9016,7 @@ impl BarApp {
             Mode::Sandbox => "Sandbox",
             Mode::Android => "Android",
             Mode::Ios => "iOS",
+            Mode::Webos => "webOS",
         }
     }
 
@@ -8219,6 +9432,30 @@ impl ButtonSpec {
 
 const LEAD_SIZE: f32 = 7.0;
 const LEAD_GAP: f32 = 6.0;
+
+/// Shorten `text` with an ellipsis to fit `width`, or `None` when too little of it would show.
+fn elide_to_width(ui: &egui::Ui, text: &str, font: f32, width: f32) -> Option<String> {
+    const MIN_CHARS: usize = 4;
+    let fits = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(
+                text.to_owned(),
+                FontId::proportional(font),
+                Color32::PLACEHOLDER,
+            )
+            .size()
+            .x
+            <= width
+    };
+    if fits(text) {
+        return Some(text.to_owned());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    (MIN_CHARS..chars.len())
+        .rev()
+        .map(|len| format!("{}…", chars[..len].iter().collect::<String>()))
+        .find(|short| fits(short))
+}
 
 fn button(
     ui: &mut egui::Ui,
@@ -13452,6 +14689,98 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn expanded_header_items_do_not_overlap() {
+        type Setup = fn(&mut BarApp);
+        let states: [(&str, Setup); 4] = [
+            ("idle", |_| {}),
+            ("wake", |app| {
+                app.state.wake_word = true;
+                app.state.wake_ready = true;
+            }),
+            ("connecting", |app| {
+                app.state.connection = ConnectionState::Connecting;
+            }),
+            ("connected", |app| {
+                app.state.connection = ConnectionState::Connected;
+            }),
+        ];
+        let host = if cfg!(windows) { "windows" } else { "linux" };
+        let email = "a.fairly.long.name@example.com";
+        for (mode, target) in [
+            (host, if cfg!(windows) { "Windows" } else { "Linux" }),
+            ("ios", "iPhone"),
+        ] {
+            for (name, setup) in states {
+                let ctx = egui::Context::default();
+                crate::fonts::install(&ctx);
+                let opts = Options::parse_from(["freefall", "--bar", "--mode", mode]);
+                let (mut app, _rx) = test_bar_app(&ctx, opts);
+                configure_visuals(&ctx, &app.palette);
+                app.state.expanded = true;
+                app.state.auth_status = AuthStatus::SignedIn(AccountSummary {
+                    source: AuthSource::FreefallAuth(PathBuf::from("/tmp/auth.json")),
+                    email: Some(email.into()),
+                    plan: Some("pro".into()),
+                    account_id: Some("acct_1".into()),
+                    can_sign_out: true,
+                    needs_refresh: false,
+                    expired: false,
+                });
+                setup(&mut app);
+                let size = Vec2::new(app.target_bar_width(), 400.0);
+                let mut run = || {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let frame = Frame::new().inner_margin(Margin::symmetric(14, 9));
+                        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                            app.expanded_ui(ui, &ctx, Instant::now());
+                        });
+                    });
+                    out.textures_delta.clear();
+                    out.shapes
+                };
+                run();
+                let header: Vec<(String, egui::Rect)> = run()
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) => Some((
+                            text.galley.job.text.clone(),
+                            text.galley.rect.translate(text.pos.to_vec2()),
+                        )),
+                        _ => None,
+                    })
+                    .filter(|(text, rect)| !text.is_empty() && rect.center().y < 42.0)
+                    .collect();
+
+                assert_eq!(
+                    header.iter().filter(|(text, _)| text == target).count(),
+                    1,
+                    "{mode} {name}: {header:?}"
+                );
+                assert!(!header.iter().any(|(text, _)| text == "iOS"));
+                if name == "idle" {
+                    assert!(
+                        header.iter().any(|(text, _)| text.starts_with("a.fairly")),
+                        "{mode} {name}: {header:?}"
+                    );
+                }
+                for (i, (a, a_rect)) in header.iter().enumerate() {
+                    for (b, b_rect) in &header[i + 1..] {
+                        assert!(
+                            !a_rect.expand2(Vec2::new(3.0, 0.0)).intersects(*b_rect),
+                            "{mode} {name}: {a:?} {a_rect:?} overlaps {b:?} {b_rect:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn collapsed_prompt_fits_hint_in_all_states() {
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
@@ -13632,5 +14961,185 @@ mod tests {
         assert_eq!(cli.ios_view(), IosView::Text);
         assert!(cli.cli_config_override_flags().contains(&"--ios-view"));
         Ok(())
+    }
+
+    #[test]
+    fn bar_target_dropdown_switches_modes_only_when_disconnected() {
+        let desktop = if cfg!(target_os = "linux") {
+            "linux"
+        } else if cfg!(windows) {
+            "windows"
+        } else {
+            return;
+        };
+        let opts = Options::parse_from(["freefall", "--mode", desktop, "--bar", "--no-mic"]);
+        let mut state = BarState::new(opts);
+        let expected_desktop = if cfg!(target_os = "linux") {
+            Mode::Linux
+        } else {
+            Mode::Windows
+        };
+        assert_eq!(
+            state.available_target_modes(),
+            vec![expected_desktop, Mode::Ios, Mode::Webos]
+        );
+        assert_eq!(state.select_mode(expected_desktop), None);
+        assert_eq!(
+            state.select_mode(Mode::Ios),
+            Some(BarAction::SetMode(Mode::Ios))
+        );
+        assert_eq!(state.base_opts.mode, Mode::Ios);
+        assert_eq!(
+            state.select_mode(Mode::Webos),
+            Some(BarAction::SetMode(Mode::Webos))
+        );
+        assert_eq!(state.base_opts.mode, Mode::Webos);
+
+        // Switching is blocked while connected/connecting.
+        state.connection = ConnectionState::Connected;
+        assert_eq!(state.select_mode(expected_desktop), None);
+        assert_eq!(state.base_opts.mode, Mode::Webos);
+
+        // Switching back works once disconnected.
+        state.connection = ConnectionState::Disconnected;
+        assert_eq!(
+            state.select_mode(expected_desktop),
+            Some(BarAction::SetMode(expected_desktop))
+        );
+        assert_eq!(state.base_opts.mode, expected_desktop);
+
+        // Sandbox and Android bars do not offer target switching.
+        let mut sandbox = BarState::new(Options::parse_from([
+            "freefall", "--mode", "sandbox", "--bar", "--no-mic",
+        ]));
+        assert!(sandbox.available_target_modes().is_empty());
+        assert_eq!(sandbox.select_mode(Mode::Ios), None);
+        assert_eq!(sandbox.select_mode(Mode::Webos), None);
+    }
+
+    #[test]
+    fn bar_settings_persist_webos_address_and_toasts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall/config.toml");
+        let mut opts = Options::parse_from(["freefall", "--mode", "webos", "--bar", "--no-mic"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        assert!(state.settings.webos_toasts);
+        state.settings.webos_url = "192.168.0.67".into();
+        state.settings.webos_toasts = false;
+        let saved = state.settings.save_now().expect("save webos settings");
+        assert_eq!(saved.webos_url.as_deref(), Some("192.168.0.67"));
+        assert_eq!(saved.webos_toasts, Some(false));
+        let reloaded = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(reloaded.webos_url.as_deref(), Some("192.168.0.67"));
+        assert_eq!(reloaded.webos_toasts, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn bar_webos_pairing_events_and_selection_flow() {
+        let mut state = BarState::new(Options::parse_from([
+            "freefall", "--mode", "linux", "--bar", "--no-mic",
+        ]));
+        assert_eq!(state.selected_target_label(), "Linux");
+        assert!(state.webos_paired_tvs.is_empty());
+
+        state.apply_bar_event(BarEvent::WebosPairState(WebosPairState::Pairing {
+            tv_name: "LG OLED77G5WUA".into(),
+            remaining_secs: Some(45),
+        }));
+        assert!(state.webos_pair_state.is_busy());
+        assert_eq!(state.status_line, "Accept on your TV (45s)");
+
+        let paired = crate::backend::webos::PairedTv {
+            id: "uuid-g5".into(),
+            name: "LG OLED77G5WUA".into(),
+            address: "192.168.0.67".into(),
+            url: "wss://192.168.0.67:3001".into(),
+            client_key: "key-1".into(),
+            cert_sha256: Some("abc".into()),
+        };
+        state.apply_bar_event(BarEvent::WebosPaired(paired));
+        assert!(!state.webos_pair_state.is_busy());
+        assert_eq!(state.base_opts.mode, Mode::Webos);
+        assert_eq!(state.selected_target_label(), "LG OLED77G5WUA");
+        assert_eq!(state.selected_webos_tv_id.as_deref(), Some("uuid-g5"));
+
+        // Forget clears selection cleanly.
+        state.apply_bar_event(BarEvent::WebosPairedList(Vec::new()));
+        assert_eq!(state.selected_webos_tv_id, None);
+        assert_eq!(state.selected_target_label(), "LG TV…");
+    }
+
+    #[test]
+    fn bar_settings_persist_ios_usb_and_urls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall/config.toml");
+        let mut opts = Options::parse_from(["freefall", "--mode", "ios", "--bar", "--no-mic"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        state.settings.ios_usb = Some(true);
+        state.settings.ios_wda_bundle_id = "ai.railbird.WebDriverAgentRunner.xctrunner".into();
+        state.settings.ios_wda_url = "http://127.0.0.1:18100".into();
+        state.settings.ios_mjpeg_url = "http://127.0.0.1:19100".into();
+        let saved = state.settings.save_now().expect("save ios settings");
+        assert_eq!(saved.ios_usb, Some(true));
+        assert_eq!(
+            saved.ios_wda_bundle_id.as_deref(),
+            Some("ai.railbird.WebDriverAgentRunner.xctrunner")
+        );
+        let on_disk = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(on_disk.ios_usb, Some(true));
+        assert_eq!(
+            on_disk.ios_wda_bundle_id.as_deref(),
+            Some("ai.railbird.WebDriverAgentRunner.xctrunner")
+        );
+        assert_eq!(
+            on_disk.ios_wda_url.as_deref(),
+            Some("http://127.0.0.1:18100")
+        );
+        assert_eq!(
+            on_disk.ios_mjpeg_url.as_deref(),
+            Some("http://127.0.0.1:19100")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bar_mirror_preview_toggles_and_enables_overlay_controls_offline() {
+        let opts = Options::parse_from(["freefall", "--mode", "ios", "--bar", "--no-mic"]);
+        let mut state = BarState::new(opts);
+        assert!(state.can_preview_mirror());
+        assert!(!state.can_test_overlay());
+
+        assert_eq!(
+            state.toggle_mirror_preview(),
+            Some(BarAction::ToggleMirrorPreview)
+        );
+        assert!(state.mirror_preview_starting);
+        assert!(!state.mirror_preview);
+
+        // Once the mirror preview opens, LiveOverlay stays active while disconnected.
+        state.apply_bar_event(BarEvent::MirrorPreview {
+            active: true,
+            starting: false,
+        });
+        state.apply_bar_event(BarEvent::LiveOverlay(Some(true)));
+        assert!(state.mirror_preview);
+        assert!(!state.mirror_preview_starting);
+        assert!(state.can_test_overlay());
+        assert_eq!(
+            state.toggle_overlay_visibility(),
+            Some(BarAction::SetOverlayVisible(false))
+        );
+
+        // Closing the preview clears live_overlay while disconnected.
+        state.apply_bar_event(BarEvent::MirrorPreview {
+            active: false,
+            starting: false,
+        });
+        assert!(!state.mirror_preview);
+        assert_eq!(state.live_overlay, None);
+        assert!(!state.can_test_overlay());
     }
 }

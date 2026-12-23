@@ -19,11 +19,13 @@ const IOS: &str = "iOS touchscreen device. A left click is a tap, and dragging o
 
 const ANDROID: &str = "Android touchscreen device. A left click is a tap, and dragging or scrolling swipes. Right click, long press, named hotkeys such as spotlight, held keys and modifier shortcuts such as cmd+c are unavailable, so use the on-screen controls. Press escape to go back and home to return to the launcher. To open an app, press home, swipe up to show all apps, then tap its icon or search for its name. Tap a text field before typing into it. Text can only contain unaccented English letters, digits and punctuation. Press enter for a new line.";
 
+const WEBOS: &str = "LG webOS TV with a Magic Remote pointer. A left click selects and a right click goes back. The arrow keys, enter, escape for Back and home for the webOS Home screen act as remote buttons. Named hotkeys such as spotlight, held keys and modifier shortcuts such as cmd+c are unavailable. To open an app, press home, then click its icon or move to it with the arrow keys and press enter. Use text only when an on-screen text field is focused.";
+
 /// The built-in profile that supplies Skydive's key names.
 pub fn profile(mode: Mode) -> &'static str {
     match mode {
         Mode::Windows => "windows",
-        Mode::Linux | Mode::Sandbox | Mode::Android | Mode::Ios => "macos",
+        Mode::Linux | Mode::Sandbox | Mode::Android | Mode::Ios | Mode::Webos => "macos",
     }
 }
 
@@ -43,6 +45,7 @@ pub fn instructions(mode: Mode, niri: bool) -> String {
         Mode::Windows => WINDOWS,
         Mode::Ios => IOS,
         Mode::Android => ANDROID,
+        Mode::Webos => WEBOS,
         Mode::Sandbox => "Linux desktop.",
     };
     let correction = if profile(mode) == "macos" {
