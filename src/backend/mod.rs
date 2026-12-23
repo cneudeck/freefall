@@ -260,7 +260,9 @@ impl Backend {
                 };
                 let capture = Capture::new(Source::Windows(monitor.clone()));
                 let screen = monitor.screen;
-                let input = Input::Windows(Box::new(Windows::new(monitor)));
+                let mut windows = Windows::new(monitor);
+                windows.speed = opts.loaded_config.windows_action_speed.unwrap_or_default();
+                let input = Input::Windows(Box::new(windows));
                 (screen, capture, renderer, input)
             }
             Mode::Android => {
@@ -352,9 +354,7 @@ impl Backend {
 
     #[cfg(test)]
     pub(crate) fn use_desktop_input_for_tests(&mut self) {
-        let mut windows = Windows::new(Monitor::default_for(Compositor::Windows));
-        windows.key_events = Some(Vec::new());
-        self.input = Input::Windows(Box::new(windows));
+        self.input = Input::Windows(Box::new(windows::recording_input()));
     }
 
     pub async fn execute(&mut self, cmd: &Value) -> Result<()> {

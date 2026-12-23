@@ -18,7 +18,7 @@ use tokio::{
 use crate::{
     backend::{
         Backend, Capture,
-        takeover::{Permit, Takeover},
+        takeover::{LocalInput, Permit, Takeover},
     },
     config::ReviewChange,
     demo,
@@ -278,6 +278,7 @@ impl Drop for ConfirmGuard<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
     BarInput,
+    PauseActions(bool),
     SubmitText(String),
     PlannerReview(ReviewChange),
     UpdateSessionContext(String),
@@ -332,13 +333,19 @@ pub struct PlannerStatus {
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
     State(ConnectionState),
-    Status { text: String, tone: Tone },
+    Status {
+        text: String,
+        tone: Tone,
+    },
     ConfirmPrompt(Option<ConfirmRequest>),
     Reply(String),
     Planner(PlannerStatus),
     PlannerActivity(Box<PlannerActivity>),
     PlannerReview(ReviewChange),
     Log(String),
+    ActionsPaused(bool),
+    /// Desktop actions are waiting for the person at the computer.
+    LocalInput(bool),
     OverlayVisible(bool),
     MicLevel(f32),
     Cleared,
@@ -409,25 +416,53 @@ impl Delivery {
     }
 }
 
+// Stamp the first packet of each command before it can wait in either queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ActionState {
+    paused: bool,
+    generation: u64,
+}
+
+impl ActionState {
+    fn set_paused(&mut self, paused: bool) -> bool {
+        if self.paused == paused {
+            return false;
+        }
+        self.paused = paused;
+        if !paused {
+            self.generation += 1;
+        }
+        true
+    }
+
+    fn permits(self, started: Self) -> bool {
+        !self.paused && self == started
+    }
+}
+
 pub struct StampedPacket {
     received: Instant,
+    actions: ActionState,
     packet: Value,
     ingress: Option<u64>,
 }
 
 pub struct Incoming {
     send: mpsc::Sender<StampedPacket>,
+    actions: watch::Receiver<ActionState>,
     freshness: Arc<Freshness>,
 }
 
 impl Incoming {
     pub async fn send(&self, packet: Value) -> Result<()> {
         let received = Instant::now();
+        let actions = *self.actions.borrow();
         let ingress = self.freshness.fresh_epoch();
         self.send
             .send(StampedPacket {
                 packet,
                 ingress,
+                actions,
                 received,
             })
             .await
@@ -447,6 +482,7 @@ enum Command {
     },
     RemoteBatch {
         received: Instant,
+        actions: ActionState,
         seq: u64,
         event: Value,
         ingress: Option<u64>,
@@ -482,6 +518,7 @@ pub struct Session<'a> {
     startup_timeout: Duration,
     ice: Arc<Mutex<IceTracker>>,
     disconnected: AtomicBool,
+    actions: watch::Sender<ActionState>,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     planner: Option<Box<Planner>>,
     pub(crate) memory: Option<crate::task_memory::Link>,
@@ -502,6 +539,7 @@ pub fn pair<'a>(
             .saturating_mul(2)
             .max(Duration::from_secs(2)),
     });
+    let (actions, action_rx) = watch::channel(ActionState::default());
     let session = Session {
         opts,
         last_activity: Mutex::new(Some(tokio::time::Instant::now())),
@@ -520,6 +558,7 @@ pub fn pair<'a>(
         startup_timeout: Duration::from_secs(8),
         ice: Arc::new(Mutex::new(IceTracker::default())),
         disconnected: AtomicBool::new(false),
+        actions,
         observer: None,
         planner: Planner::new(opts).map(Box::new),
         memory: opts
@@ -530,7 +569,11 @@ pub fn pair<'a>(
         session,
         events,
         Peer {
-            incoming: Incoming { send, freshness },
+            incoming: Incoming {
+                send,
+                freshness,
+                actions: action_rx,
+            },
             outgoing: receive,
             ready: connected,
         },
@@ -848,6 +891,7 @@ impl Session<'_> {
             let Some(StampedPacket {
                 packet,
                 ingress,
+                actions,
                 received,
             }) = next
             else {
@@ -1006,6 +1050,9 @@ impl Session<'_> {
                         marker_text(&raw.chars().take(500).collect::<String>())
                     );
                     let command = match kind {
+                        "error" if !*self.ready.borrow() => {
+                            bail!("{}", protocol::startup_error(&event["error"]));
+                        }
                         "session.created" => {
                             self.ready.send_replace(true);
                             self.notify(SessionEvent::State(ConnectionState::Connected));
@@ -1050,6 +1097,7 @@ impl Session<'_> {
                             }
                             Command::RemoteBatch {
                                 received,
+                                actions,
                                 seq: batch_seq,
                                 event,
                                 ingress,
@@ -1215,11 +1263,34 @@ impl Session<'_> {
         }
     }
 
+    async fn watch_local_input(&self) -> Result<()> {
+        match &self.takeover {
+            Some(guard) => {
+                guard
+                    .watch(|active| self.notify(SessionEvent::LocalInput(active)))
+                    .await
+            }
+            None => std::future::pending().await,
+        }
+    }
+
     async fn local_input(&self) {
         match &self.takeover {
             Some(guard) => guard.release.notified().await,
             None => std::future::pending().await,
         }
+    }
+
+    async fn apply_action_change(
+        &self,
+        backend: &mut Backend,
+        changes: &mut watch::Receiver<ActionState>,
+    ) -> Result<()> {
+        // A pause and resume can coalesce while a command is in flight.
+        backend.release_inputs().await?;
+        let paused = changes.borrow_and_update().paused;
+        self.notify(SessionEvent::ActionsPaused(paused));
+        Ok(())
     }
 
     async fn commands(
@@ -1232,21 +1303,24 @@ impl Session<'_> {
         let mut streaming = HashMap::new();
         let mut approved: Option<Instant> = None;
         let mut steered = false;
+        let mut changes = self.actions.subscribe();
+        if changes.borrow().paused {
+            changes.mark_changed();
+        }
         loop {
             let command = tokio::select! {
                 biased;
-                _ = self.local_input() => {
-                    backend.release_inputs().await?;
-                    self.notify(SessionEvent::Log("Local input took priority".into()));
+                Ok(()) = changes.changed() => {
+                    self.apply_action_change(backend, &mut changes).await?;
                     continue;
                 }
-                _ = async {
-                    if let Some(planner) = &self.planner {
-                        planner.release.notified().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                _ = self.local_input() => {
+                    backend.release_inputs().await?;
+                    continue;
+                }
+                Some(()) = futures_util::future::OptionFuture::from(
+                    self.planner.as_ref().map(|planner| planner.release.notified())
+                ) => {
                     backend.release_inputs().await?;
                     continue;
                 }
@@ -1284,6 +1358,7 @@ impl Session<'_> {
                 }
                 Command::RemoteBatch {
                     received,
+                    actions,
                     seq,
                     event,
                     ingress,
@@ -1297,18 +1372,20 @@ impl Session<'_> {
                         .context("Missing command updates")?;
                     for (idx, update) in updates.iter().enumerate() {
                         if update["op"] != "ready" {
-                            // A streamed command can span a change of directive.
+                            // A streamed command can span a pause or directive change.
                             // Deltas may omit the command type, including for waits.
                             if (self.planner.is_some()
                                 || self.opts.idle_timeout.is_some()
+                                || self.opts.can_pause_actions()
                                 || self.takeover.is_some())
                                 && matches!(update["op"].as_str(), Some("begin" | "delta"))
                                 && let Some(id) = update["command_id"].as_str()
                                 && !executed.contains(id)
                             {
-                                let (_, active, _) = streaming
-                                    .entry(id.to_owned())
-                                    .or_insert_with(|| (directive.clone(), false, received));
+                                let (_, active, _) =
+                                    streaming.entry(id.to_owned()).or_insert_with(|| {
+                                        (directive.clone(), false, (actions, received))
+                                    });
                                 if let Some(kind) = update["command"]["type"].as_str() {
                                     *active = !matches!(kind, "computer.wait" | "computer.sleep");
                                 }
@@ -1324,9 +1401,9 @@ impl Session<'_> {
                         if !executed.insert(id.to_owned()) {
                             continue;
                         }
-                        let (superseded, started) = streaming
+                        let (superseded, (started, received)) = streaming
                             .remove(id)
-                            .map_or((false, received), |(start, _, first)| {
+                            .map_or((false, (actions, received)), |(start, _, first)| {
                                 (start != directive, first)
                             });
                         let cmd = &update["command"];
@@ -1362,6 +1439,14 @@ impl Session<'_> {
                         if held {
                             backend.release_inputs().await?;
                         }
+                        if changes.has_changed()? {
+                            self.apply_action_change(backend, &mut changes).await?;
+                        }
+                        let authorized = if changes.borrow().permits(started) {
+                            authorized
+                        } else {
+                            Err(anyhow!("Skipped across a local pause"))
+                        };
                         let result = if (held || superseded)
                             && !always_allowed
                             && !matches!(kind, "computer.wait" | "computer.sleep")
@@ -1386,9 +1471,9 @@ impl Session<'_> {
                             } else {
                                 authorized.map(|_| false)
                             };
-                            if res.is_err() {
-                                batch_denied = true;
-                            } else if let Some(guard) = &self.takeover {
+                            if res.is_ok()
+                                && let Some(guard) = &self.takeover
+                            {
                                 // The approving click must not reject the work it approved,
                                 // so later commands count from when control came back.
                                 let limit =
@@ -1411,18 +1496,22 @@ impl Session<'_> {
                                 tokio::select! {
                                     _ = self.local_input() => {
                                         backend.release_inputs().await?;
-                                        Err(anyhow!("Local input interrupted wait"))
+                                        Err(LocalInput.into())
                                     }
                                     result = backend.execute_command(cmd) => result,
                                 }
                             } else {
-                                let started = approved.map_or(started, |at| at.max(started));
-                                let permit = Permit::new(self.takeover.as_ref(), started);
+                                let received = approved.map_or(received, |at| at.max(received));
+                                let permit = Permit::new(self.takeover.as_ref(), received);
                                 backend.execute_with_permit(cmd, permit).await
                             }
                         } else {
                             authorized.map(|_| false)
                         };
+                        batch_denied |= kind == "computer.confirm" && result.is_err();
+                        if changes.has_changed()? {
+                            self.apply_action_change(backend, &mut changes).await?;
+                        }
                         if working {
                             self.set_working(false);
                         }
@@ -1460,6 +1549,17 @@ impl Session<'_> {
                             self.refresh_planner_activity(planner).await?;
                         }
                         match (result, action) {
+                            (Err(e), _) if e.is::<LocalInput>() => {
+                                let message =
+                                    format!("Skipped {kind}: you were using the computer");
+                                self.trace
+                                    .record("skipped", &json!({"command_id":id,"message":message}));
+                                log(self.trace, &message);
+                                self.notify(SessionEvent::Log(message.clone()));
+                                if self.opts.ui {
+                                    self.send(json!({"kind":"log","message":message})).await?;
+                                }
+                            }
                             (Err(e), _) => {
                                 let message = format!("{kind}: {e:#}");
                                 eprintln!("[COMMAND FAILED] {message}");
@@ -1659,6 +1759,16 @@ impl Session<'_> {
             self.touch();
             match command {
                 ControlCommand::BarInput => {}
+                ControlCommand::PauseActions(paused) => {
+                    if !self.opts.can_pause_actions() {
+                        continue;
+                    }
+                    self.actions
+                        .send_if_modified(|state| state.set_paused(paused));
+                    if paused {
+                        self.confirm.resolve(None, false);
+                    }
+                }
                 ControlCommand::Disconnect => break,
                 ControlCommand::Mic(enabled) => {
                     self.send(json!({"kind":"mic","enabled":enabled})).await?;
@@ -1833,6 +1943,7 @@ impl Session<'_> {
                 std::future::pending().await
             } => result,
             result = self.frames() => result,
+            result = self.watch_local_input() => result,
             Some(result) = futures_util::future::OptionFuture::from(planning) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,
             result = self.idle_disconnect(), if self.opts.idle_timeout.is_some() => result,
@@ -2284,7 +2395,7 @@ mod tests {
             let (tx, rx) = mpsc::channel(3);
             tx.send(Command::LocalClearOverlay).await?;
             tx.send(Command::AudioClear).await?;
-            tx.send(Command::RemoteBatch { received: Instant::now(), directive: None, seq: 1, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
+            tx.send(Command::RemoteBatch { actions: ActionState::default(), received: Instant::now(), directive: None, seq: 1, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
                 {"op":"ready","command_id":"invalid","command":{"type":"computer.ink","tool":"eraser","points":[]}},
                 {"op":"ready","command_id":"pen","command":{"type":"computer.ink","tool":"pen","points":[[300,300],[360,300]]}},
                 {"op":"ready","command_id":"erase-pen","command":{"type":"computer.ink","tool":"eraser","size":20,"points":[[300,300],[360,300]]}},
@@ -2304,6 +2415,7 @@ mod tests {
             let (tx, rx) = mpsc::channel(1);
             tx.send(Command::RemoteBatch {
                 received: Instant::now(),
+                actions: ActionState::default(),
                 directive: None,
                 seq: 1,
                 ingress: Some(0),
@@ -2344,7 +2456,7 @@ mod tests {
         session.freshness.record_delivery(0);
         {
             let (tx, rx) = mpsc::channel(1);
-            tx.send(Command::RemoteBatch { received: Instant::now(), directive: None, seq: 1, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
+            tx.send(Command::RemoteBatch { actions: ActionState::default(), received: Instant::now(), directive: None, seq: 1, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
                 {"op":"ready","command_id":"queued","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"queued"}}
             ]}) }).await?;
             drop(tx);
@@ -2382,7 +2494,7 @@ mod tests {
         };
         assert_eq!(cmd["type"], "annotations.clear");
         let (tx, rx) = mpsc::channel(1);
-        tx.send(Command::RemoteBatch { received: Instant::now(), directive: None, seq: 2, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
+        tx.send(Command::RemoteBatch { actions: ActionState::default(), received: Instant::now(), directive: None, seq: 2, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
             {"op":"ready","command_id":"after","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"after clear"}}
         ]}) }).await?;
         drop(tx);
@@ -3605,6 +3717,7 @@ mod tests {
         let now = Instant::now();
         let delay = Duration::from_secs(1);
         let batch = |seq, received, updates| Command::RemoteBatch {
+            actions: ActionState::default(),
             received,
             seq,
             ingress: Some(0),
@@ -3658,6 +3771,7 @@ mod tests {
         let grace = Duration::from_millis(50);
         let start = Instant::now();
         let batch = |seq, updates| Command::RemoteBatch {
+            actions: ActionState::default(),
             received: start,
             seq,
             ingress: Some(0),
@@ -3717,6 +3831,13 @@ mod tests {
     }
 
     async fn next_command_results(peer: &mut Peer) -> Result<Vec<Value>> {
+        Ok(next_acknowledgment(peer).await?["results"]
+            .as_array()
+            .context("Missing results array")?
+            .clone())
+    }
+
+    async fn next_acknowledgment(peer: &mut Peer) -> Result<Value> {
         loop {
             match peer
                 .outgoing
@@ -3728,10 +3849,7 @@ mod tests {
                     sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
                 }
                 Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
-                    return Ok(msg["event"]["results"]
-                        .as_array()
-                        .context("Missing results array")?
-                        .clone());
+                    return Ok(msg["event"].clone());
                 }
                 Packet::Json(_) => {}
             }
@@ -3803,6 +3921,184 @@ mod tests {
             .as_deref(),
             Some("c1")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_and_resume_during_a_wait_finish_only_the_current_command() -> Result<()> {
+        let mut opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        backend.use_desktop_input_for_tests();
+        opts.mode = crate::options::Mode::Windows;
+        let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+        session.freshness.record_delivery(0);
+        let (tx, queue) = mpsc::channel(1);
+        tx.send(Command::RemoteBatch {
+            received: Instant::now(),
+            actions: ActionState::default(),
+            directive: None,
+            seq: 1,
+            ingress: Some(0),
+            event: json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"held","command":{"type":"computer.hold","key":"ctrl"}},
+                {"op":"ready","command_id":"running","command":{"type":"computer.wait","ms":1000}},
+                {"op":"ready","command_id":"tail","command":{"type":"computer.hold","key":"alt"}}
+            ]}),
+        })
+        .await?;
+        drop(tx);
+        let screen = backend.screen;
+        let mut commands = Box::pin(session.commands(&mut backend, queue, true));
+        assert!(futures_util::poll!(&mut commands).is_pending());
+        let (ctrl, control) = mpsc::channel(2);
+        ctrl.send(ControlCommand::PauseActions(true)).await?;
+        ctrl.send(ControlCommand::PauseActions(false)).await?;
+        drop(ctrl);
+        session.control(control, None, screen).await?;
+        assert!(futures_util::poll!(&mut commands).is_pending());
+        commands.await?;
+        let ack = next_acknowledgment(&mut peer).await?;
+        check_results(&ack, &[("held", true), ("running", true), ("tail", false)]);
+        assert_eq!(ack["held_modifiers"], json!([]));
+        backend.reset().await
+    }
+
+    #[tokio::test]
+    async fn pause_denies_pending_approval_and_invalidates_queued_and_streamed_actions()
+    -> Result<()> {
+        let mut opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        backend.use_desktop_input_for_tests();
+        opts.mode = crate::options::Mode::Windows;
+        let (obs, mut observed) = mpsc::unbounded_channel();
+        let (ctrl, control) = mpsc::channel(8);
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(obs);
+        let driver = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                panic!("expected initial frame")
+            };
+            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+            receive(&peer, json!({"type":"computer.commands","updates":[
+                {"op":"begin","command_id":"split"},
+                {"op":"ready","command_id":"ctrl","command":{"type":"computer.hold","key":"ctrl"}},
+                {"op":"ready","command_id":"button","command":{"type":"computer.hold","button":"left"}},
+                {"op":"ready","command_id":"prompt","command":{"type":"computer.confirm"}},
+                {"op":"ready","command_id":"tail","command":{"type":"computer.hold","key":"alt"}}
+            ]})).await?;
+            assert_eq!(
+                next_confirm_prompt(&mut observed)
+                    .await?
+                    .unwrap()
+                    .command_id,
+                "prompt"
+            );
+            ctrl.send(ControlCommand::PauseActions(true)).await?;
+            ctrl.send(ControlCommand::ConfirmResponse {
+                command_id: "prompt".into(),
+                approved: true,
+            })
+            .await?;
+            assert_eq!(next_confirm_prompt(&mut observed).await?, None);
+            assert!(next_action_state(&mut observed).await?);
+            let ack = next_acknowledgment(&mut peer).await?;
+            assert_eq!(ack["held_modifiers"], json!([]));
+            check_results(
+                &ack,
+                &[
+                    ("ctrl", true),
+                    ("button", true),
+                    ("prompt", false),
+                    ("tail", false),
+                ],
+            );
+
+            receive(&peer, json!({"type":"computer.commands","updates":[
+                {"op":"delta","command_id":"approval"},
+                {"op":"ready","command_id":"skipped","command":{"type":"computer.hold","key":"alt"}},
+                {"op":"ready","command_id":"skipped","command":{"type":"computer.hold","key":"alt"}},
+                {"op":"ready","command_id":"cancel","command":{"type":"computer.confirm.cancel"}},
+                {"op":"ready","command_id":"release","command":{"type":"computer.release"}}
+            ]})).await?;
+            check_results(
+                &next_acknowledgment(&mut peer).await?,
+                &[("skipped", false), ("cancel", true), ("release", true)],
+            );
+
+            // Both sends complete before the session runs again. The queued packet
+            // must keep its ingress state even when control wins the select.
+            receive(&peer, json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"queued","command":{"type":"computer.hold","key":"alt"}}
+            ]})).await?;
+            ctrl.send(ControlCommand::PauseActions(false)).await?;
+            assert!(!next_action_state(&mut observed).await?);
+            check_results(&next_acknowledgment(&mut peer).await?, &[("queued", false)]);
+
+            receive(&peer, json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"skipped","command":{"type":"computer.hold","key":"alt"}},
+                {"op":"ready","command_id":"fresh","command":{"type":"computer.hold","key":"shift"}},
+                {"op":"delta","command_id":"split"},
+                {"op":"ready","command_id":"split","command":{"type":"computer.hold","key":"alt"}},
+                {"op":"ready","command_id":"approval","command":{"type":"computer.confirm"}},
+                {"op":"ready","command_id":"unapproved","command":{"type":"computer.hold","key":"ctrl"}}
+            ]})).await?;
+            let ack = next_acknowledgment(&mut peer).await?;
+            check_results(
+                &ack,
+                &[
+                    ("fresh", true),
+                    ("split", false),
+                    ("approval", false),
+                    ("unapproved", false),
+                ],
+            );
+            assert_eq!(ack["held_modifiers"], json!(["shift"]));
+
+            ctrl.send(ControlCommand::PauseActions(true)).await?;
+            assert!(next_action_state(&mut observed).await?);
+            ctrl.send(ControlCommand::Disconnect).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                session.run_with_control(&mut backend, events, Some(control)),
+                driver
+            )
+        })
+        .await??;
+        assert!(backend.modifiers().is_empty());
+        backend.reset().await
+    }
+
+    async fn next_action_state(events: &mut mpsc::UnboundedReceiver<SessionEvent>) -> Result<bool> {
+        loop {
+            match events.recv().await.context("Observer closed")? {
+                SessionEvent::ActionsPaused(paused) => return Ok(paused),
+                SessionEvent::ConfirmPrompt(Some(_)) => bail!("Unexpected confirmation"),
+                _ => {}
+            }
+        }
+    }
+
+    fn check_results(ack: &Value, expected: &[(&str, bool)]) {
+        assert!(ack["event_id"].as_str().is_some_and(|id| !id.is_empty()));
+        let results = ack["results"].as_array().unwrap();
+        assert_eq!(results.len(), expected.len());
+        let mut previous = 0;
+        for (result, &(id, succeeded)) in results.iter().zip(expected) {
+            assert_eq!(result["command_id"], id);
+            let timestamp = result["timestamp"].as_u64().unwrap();
+            assert!(timestamp >= previous);
+            previous = timestamp;
+            if succeeded {
+                assert_eq!(result["status"], "succeeded");
+            } else {
+                assert_eq!(result["status"], "failed");
+                assert_eq!(result["code"], "execution_failed");
+            }
+        }
     }
 
     #[tokio::test]
@@ -4363,6 +4659,76 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn startup_reports_skydive_rejections_before_timeout() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        for (error, expected) in [
+            (
+                json!({
+                    "type": "rate_limit_error",
+                    "code": "rate_limit_exceeded",
+                    "message": "You have reached your usage limit."
+                }),
+                "Skydive: You have reached your usage limit. (rate_limit_exceeded)",
+            ),
+            (
+                json!({
+                    "code": "invalid_session",
+                    "message": "Unsupported field in session.computer.",
+                    "param": "session.computer.speed"
+                }),
+                "Skydive: Unsupported field in session.computer. (invalid_session, session.computer.speed)",
+            ),
+            (
+                json!({"message":"Try again later."}),
+                "Skydive: Try again later.",
+            ),
+            (
+                json!({"code":"rate_limit_exceeded", "message":"  \n"}),
+                "Skydive rejected the session (rate_limit_exceeded)",
+            ),
+            (Value::Null, "Skydive rejected the session"),
+        ] {
+            let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+            receive(&peer, json!({"type":"error", "error":error})).await?;
+            let err = timeout(Duration::from_secs(1), session.run(&mut backend, events))
+                .await?
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            assert!(!*peer.ready.borrow());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn error_after_session_created_keeps_receiving_events() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let backend = Backend::open(&opts).await?;
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        receive(&peer, json!({"type":"session.created"})).await?;
+        receive(
+            &peer,
+            json!({"type":"error","error":{"code":"rate_limit_exceeded"}}),
+        )
+        .await?;
+        receive(
+            &peer,
+            json!({"type":"computer.label.updated","text":"Still connected"}),
+        )
+        .await?;
+        peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+
+        let (commands, mut queue) = mpsc::channel(1);
+        session.receive(events, commands).await?;
+        assert!(
+            matches!(queue.try_recv()?, Command::Status { text, .. } if text == "Still connected")
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn startup_timeout_surfaces_passive_tcp_diagnostic_for_native_peer() -> Result<()> {
         let opts = Options::parse_from(["freefall"]);
@@ -4656,11 +5022,24 @@ mod tests {
                     ])
                     .to_string(),
                 )?;
-                image::RgbImage::from_pixel(2560, 720, image::Rgb([40, 120, 220]))
-                    .save("all.jpg")?;
+                image::RgbImage::from_pixel(1280, 720, image::Rgb([40, 120, 220]))
+                    .save("tile.jpg")?;
                 fs::write(
                     "grim",
-                    "#!/bin/sh\nn=0\ntest -f grim-count && read -r n < grim-count\nn=$((n + 1))\necho \"$n\" > grim-count\ncase \"$n\" in\n    1) exec \"$CAT\" all.jpg ;;\n    2) \"$SLEEP\" 1.7 && exec \"$CAT\" all.jpg ;;\n    3|4|5) exit 1 ;;\n    *) exec \"$CAT\" all.jpg ;;\nesac\n",
+                    r#"#!/bin/sh
+while test "$#" -gt 0 && test "$1" != -o; do shift; done
+test "$#" -ge 2 || exit 1
+count="grim-count-$2"
+n=0
+test -f "$count" && read -r n < "$count"
+n=$((n + 1))
+echo "$n" > "$count"
+case "$n" in
+    2) "$SLEEP" 1.7 ;;
+    3|4|5) exit 1 ;;
+esac
+exec "$CAT" tile.jpg
+"#,
                 )?;
                 fs::set_permissions("grim", fs::Permissions::from_mode(0o700))?;
 
@@ -4695,7 +5074,10 @@ mod tests {
                     tokio::try_join!(session.run(&mut backend, events), driver)
                 })
                 .await??;
-                assert!(fs::read_to_string("grim-count")?.trim().parse::<u32>()? >= 6);
+                for name in ["DP-1", "DP-2"] {
+                    let count = fs::read_to_string(format!("grim-count-{name}"))?;
+                    assert!(count.trim().parse::<u32>()? >= 6);
+                }
                 Ok(())
             },
         )

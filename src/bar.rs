@@ -52,22 +52,43 @@ use crate::{
 };
 
 mod accounts;
+mod history;
+#[cfg(target_os = "linux")]
+mod hyprland;
 mod planner;
+mod usage;
+#[cfg(any(windows, test))]
+mod windows_corners;
 #[cfg(any(windows, test))]
 mod windows_drag;
+#[cfg(any(windows, test))]
+mod windows_shortcuts;
 #[cfg(target_os = "linux")]
 mod x11;
 
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
+const BAR_APP_ID: &str = "freefall-bar";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
 const BAR_WIDTH_COMPACT: f32 = 360.0;
-const BAR_HEIGHT_INITIAL: f32 = 48.0;
-const PANEL_RADIUS: u8 = 22;
-const PILL_RADIUS: u8 = 24;
+// One 32 px row plus 9 px of padding and outline above and below. Opening at the size the content needs
+// avoids a first resize, which Wayland can discard before the window's first configure.
+const BAR_HEIGHT_INITIAL: f32 = 50.0;
+// Half the collapsed height, so the pill has fully rounded ends. The expanded panel keeps the
+// same corners.
+const BAR_RADIUS: u8 = 25;
 const SUBTAB_HEIGHT: f32 = 28.0;
 const RESIZE_RETRY_DELAY: Duration = Duration::from_millis(200);
-const MAX_RESIZE_RETRIES: u8 = 5;
+const MAX_RESIZE_RETRIES: u8 = 20;
+const MAX_DISCLOSURE_ANIMATION_SECS: f32 = 0.15;
+
+fn prompt_id() -> egui::Id {
+    egui::Id::unique("bar_prompt")
+}
+
+fn disclosure_id() -> egui::Id {
+    egui::Id::unique("bar_disclosure")
+}
 const ROW_LABEL_WIDTH: f32 = 104.0;
 const LOG_HEIGHT: f32 = 132.0;
 const CONTEXT_HEIGHT: f32 = 112.0;
@@ -570,6 +591,7 @@ impl DiagnosticsState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarAction {
     BarInput,
+    BrowseMemory(uuid::Uuid, Option<crate::task_memory::Deletion>),
     Connect {
         prompt: Option<String>,
         mic: bool,
@@ -587,6 +609,7 @@ pub enum BarAction {
         command_id: String,
         approved: bool,
     },
+    PauseActions(bool),
     SetMic(bool),
     SetOverlayVisible(bool),
     Disconnect,
@@ -607,10 +630,15 @@ pub enum BarAction {
     },
     ClearOverlay,
     RunDiagnostics,
+    RefreshUsage(uuid::Uuid),
     StartSignIn(SignInMethod),
     CancelSignIn,
     SignOut,
     EditAccount(auth::AccountEdit),
+    CheckProfileUsage {
+        id: uuid::Uuid,
+        accounts: auth::Accounts,
+    },
     RefreshAuth,
     CheckForUpdates {
         manual: bool,
@@ -776,6 +804,8 @@ pub struct SettingsEditor {
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
     pub close_to_tray: bool,
+    windows_show_hotkey: Option<String>,
+    windows_stop_hotkey: Option<String>,
     pub auto_update: bool,
     pub reasoning_effort: String,
     pub fps: f64,
@@ -788,6 +818,7 @@ pub struct SettingsEditor {
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
     pub ios_view: IosView,
+    windows_action_speed: crate::config::ActionSpeed,
     pub monitors: Monitors,
     pub context: String,
     pub mic: bool,
@@ -796,6 +827,7 @@ pub struct SettingsEditor {
     pub play_audio: bool,
     pub speaker_device: Option<String>,
     pub speak_labels: bool,
+    usage_reminders: bool,
     pub wake_enabled: bool,
     pub wake_chimes: bool,
     pub wake_threshold: f32,
@@ -837,6 +869,8 @@ impl SettingsEditor {
             base_config: cfg.clone(),
             bar_theme: cfg.bar_theme.unwrap_or_default(),
             close_to_tray: cfg.close_to_tray.unwrap_or(false),
+            windows_show_hotkey: cfg.windows_show_hotkey.clone(),
+            windows_stop_hotkey: cfg.windows_stop_hotkey.clone(),
             auto_update: cfg
                 .auto_update
                 .unwrap_or(crate::config::DEFAULT_AUTO_UPDATE),
@@ -850,12 +884,11 @@ impl SettingsEditor {
             overlay: cfg.overlay.unwrap_or(true),
             typewriter: cfg.typewriter,
             task_memory: cfg.task_memory.unwrap_or(false),
-            windows_input_grace_ms: cfg
-                .windows_input_grace_ms
-                .unwrap_or(crate::config::DEFAULT_INPUT_GRACE_MS),
+            windows_input_grace_ms: cfg.windows_input_grace_ms.unwrap_or_default(),
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
             ios_view: cfg.ios_view.unwrap_or_default(),
+            windows_action_speed: cfg.windows_action_speed.unwrap_or_default(),
             monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
             mic: cfg.mic.unwrap_or(crate::config::DEFAULT_MIC),
@@ -864,6 +897,7 @@ impl SettingsEditor {
             play_audio: cfg.play_audio.unwrap_or(false),
             speaker_device: normalize_device_name(cfg.speaker_device.as_deref()),
             speak_labels: cfg.speak_labels.unwrap_or(false),
+            usage_reminders: cfg.usage_reminders.unwrap_or(false),
             wake_enabled: wake.enabled,
             wake_chimes: wake.chimes,
             wake_threshold: wake.threshold,
@@ -952,6 +986,8 @@ impl SettingsEditor {
         };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
+            windows_show_hotkey: self.windows_show_hotkey.clone(),
+            windows_stop_hotkey: self.windows_stop_hotkey.clone(),
             close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
             auto_update: merge_setting(
                 base.auto_update,
@@ -967,7 +1003,7 @@ impl SettingsEditor {
             windows_input_grace_ms: merge_setting(
                 base.windows_input_grace_ms,
                 self.windows_input_grace_ms,
-                crate::config::DEFAULT_INPUT_GRACE_MS,
+                0,
             ),
             monitors: merge_setting(
                 base.monitors.clone(),
@@ -984,6 +1020,7 @@ impl SettingsEditor {
             play_audio: merge_setting(base.play_audio, self.play_audio, false),
             speaker_device,
             speak_labels: merge_setting(base.speak_labels, self.speak_labels, false),
+            usage_reminders: merge_setting(base.usage_reminders, self.usage_reminders, false),
             reasoning_effort: merge_setting(
                 base.reasoning_effort.clone(),
                 self.reasoning_effort.clone(),
@@ -1002,6 +1039,11 @@ impl SettingsEditor {
             ios_wda_url: base.ios_wda_url.clone(),
             ios_mjpeg_url: base.ios_mjpeg_url.clone(),
             ios_view: merge_setting(base.ios_view, self.ios_view, IosView::default()),
+            windows_action_speed: merge_setting(
+                base.windows_action_speed,
+                self.windows_action_speed,
+                crate::config::ActionSpeed::default(),
+            ),
             actions: self.actions.clone(),
         };
         cfg.validate()?;
@@ -1312,6 +1354,7 @@ impl TrayCommandEffect {
 
 #[derive(Clone, Debug)]
 enum BarEvent {
+    Memory(uuid::Uuid, Option<crate::task_memory::Listing>),
     Session(SessionEvent),
     WakeStatus {
         listening: bool,
@@ -1320,6 +1363,11 @@ enum BarEvent {
     WakeError(String),
     /// Live microphone state of the active session; `None` when it has no microphone track.
     LiveMic(Option<bool>),
+    ProfileUsage {
+        id: uuid::Uuid,
+        profile: Option<auth::Profile>,
+        reading: Result<crate::usage::Usage, crate::usage::Failure>,
+    },
     #[cfg(any(windows, test))]
     WindowsMonitors(Vec<WindowsMonitorInfo>),
     /// Live desktop overlay visibility of the active session or preview; `None` when unavailable.
@@ -1327,6 +1375,10 @@ enum BarEvent {
     /// Normalized standby microphone level (`0.0..=1.0`) from the wake-word listener.
     WakeMicLevel(f32),
     DiagnosticsReport(Box<ProbeReport>),
+    Usage(
+        uuid::Uuid,
+        Result<crate::usage::Usage, crate::usage::Failure>,
+    ),
     AudioDevices(AudioDeviceList),
     AuthStatus(AuthStatus),
     AccountsChanged(Result<auth::Accounts, String>),
@@ -1336,6 +1388,8 @@ enum BarEvent {
     SignInCancelled,
     /// Another `freefall --bar` launch asked this instance to show and focus its window.
     Activate,
+    #[cfg(any(windows, test))]
+    Hotkey(i32, isize),
     /// Action triggered from the desktop system tray icon or menu.
     Tray(TrayCommand),
     UpdateCheckResult {
@@ -1366,6 +1420,14 @@ pub enum BarPane {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionControl {
+    Running,
+    Pausing,
+    Paused,
+    Resuming,
+}
+
 /// Pure, UI-independent state machine for the floating control bar.
 #[derive(Debug)]
 pub struct BarState {
@@ -1375,6 +1437,8 @@ pub struct BarState {
     pub connection: ConnectionState,
     pub auth_status: AuthStatus,
     account_editor: accounts::Editor,
+    profile_usage: accounts::ProfileUsage,
+    history: history::Browser,
     pub sign_in: SignInUiState,
     pub bar_visible: bool,
     pub close_to_tray: bool,
@@ -1394,6 +1458,8 @@ pub struct BarState {
     #[cfg(target_os = "linux")]
     outputs: Vec<crate::backend::x11::Output>,
     pub windows_monitors: Vec<WindowsMonitorInfo>,
+    action_control: ActionControl,
+    local_input: bool,
     pub status_line: String,
     pub status_tone: Tone,
     pub pane: Option<BarPane>,
@@ -1403,6 +1469,7 @@ pub struct BarState {
     pub pending_confirm: Option<ConfirmRequest>,
     pub settings: SettingsEditor,
     pub diagnostics: DiagnosticsState,
+    usage: usage::Meter,
     pub update: UpdateUiState,
     pub audio_devices: AudioDeviceList,
     pub audio_devices_loading: bool,
@@ -1410,6 +1477,8 @@ pub struct BarState {
     pub logs: VecDeque<LogEntry>,
     pub log_copy_feedback: Option<(LogCopyFeedback, Instant)>,
     pub double_escape: DoubleEscape,
+    #[cfg(any(windows, test))]
+    shortcuts: windows_shortcuts::Bindings,
 }
 
 impl BarState {
@@ -1441,6 +1510,8 @@ impl BarState {
             connection: ConnectionState::Disconnected,
             auth_status: AuthStatus::Unknown,
             account_editor: accounts::Editor::default(),
+            profile_usage: accounts::ProfileUsage::default(),
+            history: history::Browser::default(),
             sign_in: SignInUiState::Idle,
             bar_visible: true,
             close_to_tray,
@@ -1460,6 +1531,8 @@ impl BarState {
             #[cfg(target_os = "linux")]
             outputs: Vec::new(),
             windows_monitors: Vec::new(),
+            action_control: ActionControl::Running,
+            local_input: false,
             status_line,
             status_tone: Tone::Info,
             pane: None,
@@ -1469,6 +1542,7 @@ impl BarState {
             pending_confirm: None,
             settings,
             diagnostics: DiagnosticsState::default(),
+            usage: usage::Meter::default(),
             update: UpdateUiState::Idle,
             audio_devices: AudioDeviceList::default(),
             audio_devices_loading: false,
@@ -1476,6 +1550,8 @@ impl BarState {
             logs: VecDeque::new(),
             log_copy_feedback: None,
             double_escape: DoubleEscape::new(),
+            #[cfg(any(windows, test))]
+            shortcuts: windows_shortcuts::Bindings::default(),
         }
     }
 
@@ -1508,6 +1584,21 @@ impl BarState {
         typewriter_supported_for(self.base_opts.mode, self.compositor) && self.layer_shell_available
     }
 
+    #[cfg(windows)]
+    fn sync_shortcuts(&mut self) {
+        const WARNING: &str = "Global shortcut unavailable. Check Settings → General.";
+        if self.shortcuts.sync(&self.base_opts.loaded_config) {
+            if self.status_line != WARNING {
+                self.status_tone = Tone::Warning;
+                self.status_line = WARNING.into();
+                self.push_log(LogKind::Error, WARNING);
+            }
+        } else if self.status_line == WARNING {
+            self.status_line.clear();
+            self.status_tone = Tone::Info;
+        }
+    }
+
     pub fn apply_saved_config(&mut self, cfg: &ConfigFile) -> BarAction {
         let prev_text_only = self.base_opts.planner_text_only();
         let prev_mic = self.base_opts.mic();
@@ -1518,6 +1609,10 @@ impl BarState {
         let mut prev_wake = self.base_opts.wake_config();
         let prev_mic_device = self.base_opts.mic_device();
 
+        if self.base_opts.loaded_config.usage_reminders != cfg.usage_reminders {
+            self.usage.check_soon();
+            self.usage.dismiss_notice();
+        }
         self.base_opts.apply_config(cfg);
         self.close_to_tray = self.base_opts.close_to_tray();
 
@@ -1948,8 +2043,11 @@ impl BarState {
     }
 
     fn on_session_disconnected(&mut self, was_active: bool) {
+        self.usage.dismiss_notice();
         self.live_planner = None;
         self.planner_status = None;
+        self.action_control = ActionControl::Running;
+        self.local_input = false;
         self.applied_session_context = None;
         if was_active && self.clear_context_on_disconnect && !self.session_context.is_empty() {
             self.session_context.clear();
@@ -1965,6 +2063,7 @@ impl BarState {
     }
 
     pub fn start_sign_in(&mut self, method: SignInMethod) -> BarAction {
+        self.history.close();
         self.sign_in = SignInUiState::Starting;
         self.status_line = "Starting ChatGPT sign-in…".into();
         self.status_tone = Tone::Info;
@@ -1985,8 +2084,16 @@ impl BarState {
         }
     }
 
+    fn forget_current_usage(&mut self) {
+        self.profile_usage
+            .forget(self.base_opts.accounts.current.as_ref());
+    }
+
     pub fn sign_out(&mut self) -> BarAction {
+        self.usage = usage::Meter::default();
+        self.history.close();
         self.sign_in = SignInUiState::Idle;
+        self.forget_current_usage();
         if !self.is_active() {
             self.status_line = "Signing out…".into();
             self.status_tone = Tone::Info;
@@ -2044,9 +2151,10 @@ impl BarState {
     }
 
     pub fn connect_action(&mut self) -> Option<BarAction> {
-        if self.is_active() {
+        if self.is_active() || self.history.busy() {
             return None;
         }
+        self.history.close();
         let draft = self.prompt_draft.trim().to_owned();
         let prompt = if draft.is_empty() {
             None
@@ -2141,6 +2249,24 @@ impl BarState {
         }
     }
 
+    fn toggle_actions(&mut self) -> Option<BarAction> {
+        if !self.base_opts.can_pause_actions() || self.connection != ConnectionState::Connected {
+            return None;
+        }
+        let pause = match self.action_control {
+            ActionControl::Running => true,
+            ActionControl::Paused => false,
+            _ => return None,
+        };
+        self.action_control = if pause {
+            self.pending_confirm = None;
+            ActionControl::Pausing
+        } else {
+            ActionControl::Resuming
+        };
+        Some(BarAction::PauseActions(pause))
+    }
+
     pub fn trigger_emergency_stop(&mut self, reason: &str) -> BarAction {
         self.mark_stopped(reason, Tone::Warning);
         BarAction::EmergencyStop
@@ -2222,6 +2348,11 @@ impl BarState {
                 }
             }
             SessionEvent::ConfirmPrompt(prompt) => match prompt {
+                Some(_)
+                    if matches!(
+                        self.action_control,
+                        ActionControl::Pausing | ActionControl::Paused
+                    ) => {}
                 Some(req) => {
                     let log_msg = match &req.detail {
                         Some(detail) => format!("Confirmation requested: {} — {detail}", req.title),
@@ -2292,6 +2423,16 @@ impl BarState {
                         0.0
                     };
                 }
+            }
+            SessionEvent::ActionsPaused(paused) => {
+                self.action_control = match (self.action_control, paused) {
+                    (ActionControl::Pausing, true) => ActionControl::Paused,
+                    (ActionControl::Resuming, false) => ActionControl::Running,
+                    (current, _) => current,
+                };
+            }
+            SessionEvent::LocalInput(active) => {
+                self.local_input = active && self.connection == ConnectionState::Connected;
             }
             SessionEvent::Cleared => {
                 self.push_log(LogKind::Status, "Overlay cleared");
@@ -2378,6 +2519,7 @@ impl BarState {
         match cmd {
             TrayCommand::ToggleVisible => {
                 if self.bar_visible {
+                    self.history.close();
                     self.bar_visible = false;
                     TrayCommandEffect {
                         visibility: Some(false),
@@ -2389,6 +2531,7 @@ impl BarState {
             }
             TrayCommand::ShowBar => self.handle_activate(),
             TrayCommand::HideBar => {
+                self.history.close();
                 self.bar_visible = false;
                 TrayCommandEffect {
                     visibility: Some(false),
@@ -2422,6 +2565,7 @@ impl BarState {
                     | UpdateUiState::Installing { .. } => None,
                     _ => {
                         self.settings.tab = SettingsTab::General;
+                        self.history.close();
                         self.pane = Some(BarPane::Settings);
                         self.request_update_check(true)
                     }
@@ -2442,7 +2586,17 @@ impl BarState {
     }
 
     fn apply_bar_event(&mut self, event: BarEvent) -> Option<TrayCommandEffect> {
+        if matches!(
+            &event,
+            BarEvent::AccountsChanged(_)
+                | BarEvent::SignInSucceeded(_)
+                | BarEvent::Session(SessionEvent::State(_))
+        ) || matches!(&event, BarEvent::AuthStatus(status) if status != &self.auth_status)
+        {
+            self.history.close();
+        }
         match event {
+            BarEvent::Memory(id, result) => self.finish_history(id, result),
             BarEvent::Session(ev) => self.apply_event(ev),
             BarEvent::WakeStatus { listening, text } => {
                 self.wake_ready = listening;
@@ -2454,6 +2608,13 @@ impl BarState {
                     self.status_tone = Tone::Info;
                 }
                 self.push_log(LogKind::Status, text);
+            }
+            BarEvent::ProfileUsage {
+                id,
+                profile,
+                reading,
+            } => {
+                self.profile_usage.finish(id, profile.as_ref(), reading);
             }
             BarEvent::LiveMic(mic) => {
                 self.live_mic = mic;
@@ -2500,10 +2661,17 @@ impl BarState {
                 self.status_tone = Tone::Error;
                 self.push_log(LogKind::Error, msg);
             }
+            BarEvent::Usage(id, result) => {
+                let remind = self.usage_reminders_active();
+                if let Some(text) = self.usage.finish(id, result, remind, Instant::now()) {
+                    self.push_log(LogKind::Status, text);
+                }
+            }
             BarEvent::AccountsChanged(result) => self.accounts_changed(result),
             BarEvent::AuthStatus(status) => {
                 let signed_out = status.is_signed_out();
                 let expired = status.summary().is_some_and(|s| s.expired);
+                self.usage.identify(&status);
                 self.auth_status = status;
                 if !self.is_active() && !self.sign_in.is_in_progress() {
                     if signed_out
@@ -2569,7 +2737,10 @@ impl BarState {
             BarEvent::SignInSucceeded(summary) => {
                 let label = summary.display_label();
                 self.auth_status = AuthStatus::SignedIn(summary);
+                self.usage.identify(&self.auth_status);
+                self.usage.check_soon();
                 self.sign_in = SignInUiState::Idle;
+                self.forget_current_usage();
                 let msg = format!("Signed in as {label}");
                 if !self.is_active() {
                     self.status_line = msg.clone();
@@ -2590,6 +2761,19 @@ impl BarState {
                     self.status_line = "Sign-in canceled".into();
                     self.status_tone = Tone::Info;
                 }
+            }
+            #[cfg(any(windows, test))]
+            BarEvent::Hotkey(id, param) => {
+                use windows_shortcuts::Shortcut;
+                return Some(match self.shortcuts.action(id, param)? {
+                    Shortcut::Show => self.handle_activate(),
+                    Shortcut::Stop => TrayCommandEffect {
+                        action: Some(
+                            self.trigger_emergency_stop("Session stopped by global shortcut"),
+                        ),
+                        ..TrayCommandEffect::none()
+                    },
+                });
             }
             BarEvent::Activate => return Some(self.handle_activate()),
             BarEvent::Tray(cmd) => return Some(self.handle_tray_command(cmd)),
@@ -3018,6 +3202,7 @@ fn spawn_driver(
     runtime.spawn(async move {
         let mut active: Option<ActiveSession> = None;
         let mut active_sign_in: Option<ActiveSignIn> = None;
+        let mut history = None;
         let mut auth_probe: Option<tokio::task::JoinHandle<()>> =
             Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
         let mut preview: Option<PreviewOverlay> = None;
@@ -3030,6 +3215,8 @@ fn spawn_driver(
         let update_timer = tokio::time::sleep(AUTO_CHECK_INITIAL_DELAY);
         tokio::pin!(update_timer);
         let mut update_task: Option<tokio::task::JoinHandle<()>> = None;
+        let usage_cancel = CancellationToken::new();
+        let mut usage_checks = tokio::task::JoinSet::new();
 
         if base_opts.wake_word_enabled() {
             wake = Some(WakeHandle::start(
@@ -3069,6 +3256,10 @@ fn spawn_driver(
             }
 
             tokio::select! {
+                event = history::completed(&mut history) => {
+                    history = None;
+                    emit(&events, &repaint, event);
+                }
                 () = &mut update_timer, if auto_update_enabled => {
                     update_timer
                         .as_mut()
@@ -3157,7 +3348,7 @@ fn spawn_driver(
                             emit(&events, &repaint, BarEvent::WakeError(err));
                         }
                         WakeEvent::Triggered(det) => match det.kind {
-                            WakeKind::Start if active.is_none() => {
+                            WakeKind::Start if active.is_none() && history.is_none() => {
                                 drop_preview(&mut preview).await;
                                 if wake_cfg.chimes {
                                     play_chime(Chime::Wake, base_opts.speaker_device());
@@ -3256,6 +3447,20 @@ fn spawn_driver(
                                 w.set_phase(WakePhase::Standby);
                             }
                         }
+                        BarAction::BrowseMemory(id, delete) => {
+                            if active.is_some() || history.is_some()
+                                || active_sign_in.as_ref().is_some_and(|s| !s.task.is_finished())
+                            {
+                                emit(&events, &repaint, BarEvent::Memory(id, None));
+                            } else {
+                                let accounts = base_opts.accounts.clone();
+                                let sandbox = base_opts.mode == Mode::Sandbox;
+                                let task = tokio::spawn(crate::protocol::browse_task_memory(
+                                    accounts, sandbox, delete,
+                                ));
+                                history = Some((id, task));
+                            }
+                        }
                         BarAction::BarInput => {
                             if let Some(session) = &active {
                                 let _ = session.control.try_send(ControlCommand::BarInput);
@@ -3315,6 +3520,15 @@ fn spawn_driver(
                                     .is_err()
                             {
                                 emit_session(&events, &repaint, SessionEvent::ConfirmPrompt(None));
+                            }
+                        }
+                        BarAction::PauseActions(paused) => {
+                            if let Some(session) = &active
+                                && session.control.send(ControlCommand::PauseActions(paused)).await.is_err()
+                            {
+                                emit_session(&events, &repaint, SessionEvent::Log(
+                                    "Session closed before the action control changed".into(),
+                                ));
                             }
                         }
                         BarAction::SetMic(enabled) => {
@@ -3656,6 +3870,17 @@ fn spawn_driver(
                             clear_preview(&mut preview).await;
                             emit_session(&events, &repaint, SessionEvent::Cleared);
                         }
+                        BarAction::RefreshUsage(id) => {
+                            while usage_checks.try_join_next().is_some() {}
+                            let accounts = base_opts.accounts.clone();
+                            let cancel = usage_cancel.clone();
+                            let events = events.clone();
+                            let repaint = repaint.clone();
+                            usage_checks.spawn(async move {
+                                let result = crate::usage::fetch(&accounts, &cancel).await;
+                                emit(&events, &repaint, BarEvent::Usage(id, result));
+                            });
+                        }
                         BarAction::RunDiagnostics => {
                             let accounts = base_opts.accounts.clone();
                             let wake_model_dir = base_opts.wake_config().model_dir;
@@ -3749,6 +3974,29 @@ fn spawn_driver(
                             }
                             cancel_auth_probe(&mut auth_probe).await;
                             auth_probe = Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
+                        }
+                        BarAction::CheckProfileUsage { id, accounts } => {
+                            let cancel = usage_cancel.clone();
+                            let events = events.clone();
+                            let repaint = repaint.clone();
+                            usage_checks.spawn(async move {
+                                accounts::check_usage(
+                                    &accounts,
+                                    &cancel,
+                                    |account| {
+                                        let cancel = cancel.clone();
+                                        async move { crate::usage::fetch(&account, &cancel).await }
+                                    },
+                                    |profile, reading| {
+                                        emit(
+                                            &events,
+                                            &repaint,
+                                            BarEvent::ProfileUsage { id, profile, reading },
+                                        );
+                                    },
+                                )
+                                .await;
+                            });
                         }
                         action @ (BarAction::RefreshAuth | BarAction::EditAccount(_)) => {
                             let busy = active.is_some()
@@ -3941,6 +4189,7 @@ fn spawn_driver(
         }
         stop_active(&mut active).await;
         drop_preview(&mut preview).await;
+        crate::usage::finish_checks(&usage_cancel, &mut usage_checks).await;
     })
 }
 
@@ -3979,13 +4228,19 @@ struct BarApp {
     requested_size: Vec2,
     requested_at: Instant,
     resize_retries: u8,
-    prompt_open: bool,
+    /// The wrong size the window last had; a different one restarts the retries.
+    refused_size: Vec2,
+    keep_prompt_focus: bool,
+    #[cfg(target_os = "linux")]
+    hyprland_placement: Option<hyprland::PlacementHandle>,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
     last_bar_input: Option<Instant>,
     #[cfg(windows)]
     windows_drag: windows_drag::WindowsDragController,
+    #[cfg(windows)]
+    windows_region: windows_corners::BarRegion,
 }
 
 impl BarApp {
@@ -4004,6 +4259,8 @@ impl BarApp {
     ) -> Self {
         let palette = Palette::for_theme(opts.bar_theme());
         let mut state = BarState::new(opts);
+        #[cfg(windows)]
+        state.sync_shortcuts();
         #[cfg(target_os = "linux")]
         if state.compositor == Compositor::X11 {
             state.refresh_x11();
@@ -4037,13 +4294,18 @@ impl BarApp {
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             requested_at: Instant::now(),
             resize_retries: 0,
-            prompt_open: false,
+            refused_size: Vec2::ZERO,
+            keep_prompt_focus: false,
+            #[cfg(target_os = "linux")]
+            hyprland_placement: None,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
             last_bar_input: None,
             #[cfg(windows)]
             windows_drag: windows_drag::WindowsDragController::default(),
+            #[cfg(windows)]
+            windows_region: windows_corners::BarRegion::default(),
         }
     }
 
@@ -4065,6 +4327,8 @@ impl BarApp {
 
     fn apply_saved_config(&mut self, ctx: &egui::Context, cfg: &ConfigFile) {
         let action = self.state.apply_saved_config(cfg);
+        #[cfg(windows)]
+        self.state.sync_shortcuts();
         let new_palette = Palette::for_theme(self.state.base_opts.bar_theme());
         if new_palette.dark != self.palette.dark {
             self.palette = new_palette;
@@ -4077,6 +4341,15 @@ impl BarApp {
     fn save_settings_now(&mut self, ctx: &egui::Context) {
         if let Some(cfg) = self.state.settings.save_now() {
             self.apply_saved_config(ctx, &cfg);
+        } else {
+            let cfg = &self.state.base_opts.loaded_config;
+            let settings = &mut self.state.settings;
+            settings
+                .windows_show_hotkey
+                .clone_from(&cfg.windows_show_hotkey);
+            settings
+                .windows_stop_hotkey
+                .clone_from(&cfg.windows_stop_hotkey);
         }
     }
 
@@ -4102,7 +4375,12 @@ impl BarApp {
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.flush_settings(ctx);
+        self.state.history.close();
         self.state.bar_visible = false;
+        #[cfg(target_os = "linux")]
+        if let Some(placement) = &mut self.hyprland_placement {
+            placement.hide();
+        }
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.sync_tray();
     }
@@ -4118,6 +4396,10 @@ impl BarApp {
         if let Some(visible) = effect.visibility {
             if !visible {
                 self.flush_settings(ctx);
+                #[cfg(target_os = "linux")]
+                if let Some(placement) = &mut self.hyprland_placement {
+                    placement.hide();
+                }
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
             if visible {
@@ -4182,6 +4464,34 @@ impl BarApp {
                 && matches!(self.state.status_tone, Tone::Warning | Tone::Error))
     }
 
+    fn show_status(ui: &mut egui::Ui, text: RichText) {
+        if text.is_empty() {
+            return;
+        }
+        let viewport_width = ui.ctx().content_rect().width();
+        let max_width = if viewport_width.is_finite() {
+            (viewport_width - 24.0).clamp(160.0, 360.0)
+        } else {
+            360.0
+        };
+        let response = ui.add(
+            egui::Label::new(text.clone())
+                .truncate()
+                .show_tooltip_when_elided(false),
+        );
+        let elided = response.intrinsic_size().is_some_and(|size| {
+            size.x > response.rect.width() + 0.5 || size.y > response.rect.height() + 0.5
+        });
+        if elided {
+            egui::Tooltip::for_enabled(&response)
+                .width(max_width)
+                .show(|ui| {
+                    ui.set_max_width(max_width);
+                    ui.add(egui::Label::new(text).wrap());
+                });
+        }
+    }
+
     /// Close, expand/collapse, session and mic buttons, laid out right to left.
     /// Returns the left edge of the mic button.
     fn window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> f32 {
@@ -4209,7 +4519,9 @@ impl BarApp {
         let toggle = round_button(
             ui,
             p.ghost_tint(),
-            Lead::Expand { open: expanded },
+            Lead::Expand {
+                progress: disclosure_progress(ctx, expanded, ui.style().animation_time),
+            },
             if expanded {
                 "Hide controls"
             } else {
@@ -4221,8 +4533,16 @@ impl BarApp {
         } else {
             "Show controls and log"
         });
+        // window_controls runs before prompt_field in the same frame, so flag
+        // prompt_field to skip surrender_focus on the toggle press/click frames.
+        let keep_on_toggle = toggle.clicked_by(egui::PointerButton::Primary)
+            || (toggle.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed()));
+        if keep_on_toggle && ctx.memory(|m| m.has_focus(prompt_id())) {
+            self.keep_prompt_focus = true;
+        }
         if toggle.clicked() {
             if expanded {
+                self.state.history.close();
                 self.flush_settings(ctx);
             }
             self.state.expanded = !expanded;
@@ -4294,10 +4614,21 @@ impl BarApp {
         } else {
             p.panel
         };
+        let keep_focus = std::mem::take(&mut self.keep_prompt_focus);
+        let prev_surrender = keep_focus.then(|| {
+            ui.ctx().options_mut(|options| {
+                std::mem::replace(
+                    &mut options.input_options.surrender_focus_on,
+                    egui::SurrenderFocusOn::Never,
+                )
+            })
+        });
         let draft = &mut self.state.prompt_draft;
         let input = ui.add_sized(
             Vec2::new(ui.available_width(), ButtonSpec::CLOSE.height),
             TextEdit::singleline(draft)
+                // Use one selection and undo history in both layouts.
+                .id(prompt_id())
                 .font(FontId::proportional(14.5))
                 .hint_text(RichText::new(hint).color(p.faint))
                 .frame(
@@ -4307,6 +4638,10 @@ impl BarApp {
                         .inner_margin(Margin::symmetric(12, 7)),
                 ),
         );
+        if let Some(prev) = prev_surrender {
+            ui.ctx()
+                .options_mut(|options| options.input_options.surrender_focus_on = prev);
+        }
         let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if (enter_pressed || send_clicked)
             && let Some(action) = self.state.submit_prompt()
@@ -4324,6 +4659,7 @@ impl BarApp {
     fn set_pane(&mut self, ctx: &egui::Context, pane: Option<BarPane>) {
         if self.state.pane != pane {
             self.flush_settings(ctx);
+            self.state.history.close();
             self.state.pane = pane;
         }
         ctx.request_repaint();
@@ -4436,6 +4772,34 @@ impl BarApp {
         }
     }
 
+    fn pause_controls(&mut self, ui: &mut egui::Ui, expanded: bool) {
+        if self.state.connection != ConnectionState::Connected
+            || !self.state.base_opts.can_pause_actions()
+        {
+            return;
+        }
+        let (label, enabled) = match self.state.action_control {
+            ActionControl::Running if !expanded => return,
+            ActionControl::Running => ("Pause actions", true),
+            ActionControl::Pausing => ("Pausing…", false),
+            ActionControl::Paused => ("Resume actions", true),
+            ActionControl::Resuming => ("Resuming…", false),
+        };
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(enabled, egui::Button::new(label))
+                .on_hover_text("Pause lets the current action finish and denies pending approval. Resume accepts only new actions.")
+                .clicked()
+                && let Some(action) = self.state.toggle_actions()
+            {
+                self.dispatch(action);
+            }
+            if self.state.action_control == ActionControl::Paused {
+                ui.label(RichText::new("Actions paused").color(self.palette.amber));
+            }
+            ui.label("Sharing stays on. Usage may continue.");
+        });
+    }
+
     fn collapsed_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
         let p = self.palette;
         ui.horizontal(|ui| {
@@ -4483,11 +4847,13 @@ impl BarApp {
                     }
                 }
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let input = self.prompt_field(ui, "Ask Skydive…", false);
-                // egui keeps widget focus after the window loses it.
-                let window_focused = ui.input(|i| i.focused);
-                self.prompt_open =
-                    !self.state.prompt_draft.is_empty() || (input.has_focus() && window_focused);
+                // Reuse the hint so a nudge of the mouse never resizes the bar.
+                let hint = if self.state.local_input {
+                    "Paused for you…"
+                } else {
+                    "Ask Skydive…"
+                };
+                self.prompt_field(ui, hint, false);
             });
         });
         if self.state.pending_confirm.is_some() {
@@ -4495,14 +4861,18 @@ impl BarApp {
             if self.state.double_escape.armed_at(now)
                 && let Some(status) = self.status_text(now)
             {
-                ui.add(egui::Label::new(status).truncate());
+                Self::show_status(ui, status);
             }
         } else if self.status_needs_attention(now)
             && let Some(status) = self.status_text(now)
         {
-            ui.add(egui::Label::new(status).truncate());
+            Self::show_status(ui, status);
+        }
+        if self.state.pending_confirm.is_none() && !self.status_needs_attention(now) {
+            self.state.usage.notice(ui, &p, now);
         }
         self.planner_controls(ui);
+        self.pause_controls(ui, false);
         if self.state.sign_in.is_visible() {
             self.sign_in_panel_ui(ui, ctx, now);
         }
@@ -5019,8 +5389,18 @@ impl BarApp {
                 .on_hover_cursor(egui::CursorIcon::Grab)
                 .on_hover_text("Drag to move");
             self.start_bar_drag(&wordmark);
-            let mode_resp = ui.label(RichText::new(self.mode_badge()).size(12.0).color(p.muted));
-            let mut drag_left = mode_resp.rect.right();
+            let (status, color) = self.header_status();
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, color);
+            let mut drag_left = ui
+                .label(RichText::new(status).size(12.0).color(color))
+                .on_hover_text(if self.state.local_input {
+                    "Desktop actions resume after you stop using the mouse and keyboard"
+                } else {
+                    self.mode_badge()
+                })
+                .rect
+                .right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let (label, tint) = if self.state.session_context_dirty() {
                     ("Context modified", p.warning_tint())
@@ -5061,6 +5441,8 @@ impl BarApp {
 
         if self.state.pending_confirm.is_some() {
             self.confirm_banner_ui(ui);
+        } else {
+            self.state.usage.notice(ui, &p, now);
         }
 
         ui.horizontal(|ui| {
@@ -5085,6 +5467,7 @@ impl BarApp {
         if self.state.compositor == Compositor::X11 {
             self.display_row(ui);
         }
+        self.pause_controls(ui, true);
         if self.state.pane != Some(BarPane::Planner) {
             self.planner_controls(ui);
         }
@@ -5284,7 +5667,7 @@ impl BarApp {
                 ui,
                 "Context",
                 context_tint,
-                Lead::None,
+                Lead::Pane(BarPane::Context),
                 true,
                 ButtonSpec::TAB,
             )
@@ -5324,7 +5707,7 @@ impl BarApp {
                     } else {
                         p.ghost_tint()
                     };
-                if button(ui, label, tint, Lead::None, true, ButtonSpec::TAB)
+                if button(ui, label, tint, Lead::Pane(pane), true, ButtonSpec::TAB)
                     .on_hover_text(hint)
                     .clicked()
                 {
@@ -5344,8 +5727,9 @@ impl BarApp {
                 keycap(ui, &p, "Esc");
                 ui.add_space(4.0);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let status = self.status_text(now).unwrap_or_default();
-                    ui.add(egui::Label::new(status).truncate());
+                    if let Some(status) = self.status_text(now) {
+                        Self::show_status(ui, status);
+                    }
                 });
             });
         });
@@ -5366,6 +5750,16 @@ impl BarApp {
         let mut inject_clicked = false;
         let mut promote_clicked = false;
         let mut save_task_memory = None;
+        if !self.state.base_opts.mode.is_mobile()
+            && self.state.connection == ConnectionState::Disconnected
+            && !self.state.sign_in.is_in_progress()
+        {
+            if self.history_ui(ui) {
+                return;
+            }
+        } else {
+            self.state.history.close();
+        }
 
         Frame::new()
             .fill(p.log_bg)
@@ -6010,6 +6404,37 @@ impl BarApp {
             });
         }
 
+        if is_windows_mode {
+            use crate::config::ActionSpeed;
+            ui.horizontal(|ui| {
+                row_label(ui, p, "Action speed");
+                segmented(ui, p, |ui| {
+                    for (speed, label) in [
+                        (ActionSpeed::Deliberate, "deliberate"),
+                        (ActionSpeed::Balanced, "balanced"),
+                        (ActionSpeed::Fast, "fast"),
+                    ] {
+                        let tint = if s.windows_action_speed == speed {
+                            p.segment_on()
+                        } else {
+                            p.segment_off()
+                        };
+                        if button(ui, label, tint, Lead::None, true, ButtonSpec::SEGMENT)
+                            .on_hover_text(
+                                "Pace of pointer motion, clicks and typing. \
+                                 Applies on the next connection.",
+                            )
+                            .clicked()
+                            && s.windows_action_speed != speed
+                        {
+                            s.windows_action_speed = speed;
+                            *save_immediate = true;
+                        }
+                    }
+                });
+            });
+        }
+
         // FPS + Timeout
         ui.horizontal(|ui| {
             row_label(ui, p, "Capture FPS");
@@ -6046,17 +6471,34 @@ impl BarApp {
         if is_windows_mode {
             ui.horizontal_wrapped(|ui| {
                 row_label(ui, p, "Local input");
-                let response = ui.add(
-                    egui::Slider::new(&mut s.windows_input_grace_ms, 0..=10000).step_by(250.0),
-                ).on_hover_text("On the next connection, pause desktop actions when you move the mouse or type. Set to zero to disable. Screen and audio sharing continue.");
-                ui.label("ms before new actions");
-                if s.windows_input_grace_ms == 0 {
-                    ui.label(RichText::new("Off").color(p.muted));
-                }
-                if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                let mut on = s.windows_input_grace_ms > 0;
+                if toggle_chip(ui, p, &mut on, "Pause while I use the computer", true, false)
+                    .on_hover_text(
+                        "Moving the mouse or typing releases held inputs and skips waiting \
+                         actions. Screen and audio sharing continue. Applies on the next connection.",
+                    )
+                    .clicked()
+                {
+                    s.windows_input_grace_ms = if on {
+                        crate::config::SUGGESTED_INPUT_GRACE_MS
+                    } else {
+                        0
+                    };
                     *save_immediate = true;
-                } else if response.changed() {
-                    *mark_debounced = true;
+                }
+                if on {
+                    let response = ui
+                        .add(
+                            egui::Slider::new(&mut s.windows_input_grace_ms, 250..=10000)
+                                .step_by(250.0)
+                                .suffix(" ms"),
+                        )
+                        .on_hover_text("How long you must be idle before new actions run");
+                    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                        *save_immediate = true;
+                    } else if response.changed() {
+                        *mark_debounced = true;
+                    }
                 }
             });
         }
@@ -6276,6 +6718,10 @@ impl BarApp {
             });
         }
 
+        #[cfg(any(windows, test))]
+        if (cfg!(windows) || is_windows_mode) && self.state.shortcuts.editor(ui, p, s) {
+            *save_immediate = true;
+        }
         if cfg!(windows) || is_windows_mode {
             ui.horizontal_wrapped(|ui| {
                 row_label(ui, p, "Windows monitors");
@@ -6587,6 +7033,9 @@ impl BarApp {
                 }
             });
 
+        if !in_progress && status.summary().is_some_and(|s| !s.expired) {
+            self.usage_ui(ui, p);
+        }
         if !in_progress {
             ui.horizontal_wrapped(|ui| match &status {
                 AuthStatus::SignedOut { .. } => {
@@ -6704,6 +7153,7 @@ impl BarApp {
                     }
                 }
             });
+            self.profile_usage_ui(ui, p);
         }
 
         let note = match &status {
@@ -7357,11 +7807,28 @@ impl BarApp {
         }
     }
 
+    /// The session state shown beside the wordmark, or the mode when idle.
+    fn header_status(&self) -> (&'static str, Color32) {
+        let p = &self.palette;
+        match self.state.connection {
+            ConnectionState::Connected if self.state.local_input => {
+                ("Paused while you work", p.amber)
+            }
+            ConnectionState::Connected if self.state.mic_wave_active() => ("Listening", p.ok),
+            ConnectionState::Connected => ("Connected", p.ok),
+            ConnectionState::Connecting => ("Connecting", p.amber),
+            ConnectionState::Demo => ("Preview", p.text),
+            ConnectionState::Disconnected if self.state.wake_word && self.state.wake_ready => {
+                ("Wake word on", p.ok)
+            }
+            ConnectionState::Disconnected => (self.mode_badge(), p.muted),
+        }
+    }
+
     fn target_bar_width(&self) -> f32 {
         if self.state.expanded {
             expanded_bar_width(self.state.base_opts.mode)
-        } else if self.prompt_open
-            || self.state.pending_confirm.is_some()
+        } else if self.state.pending_confirm.is_some()
             || self
                 .state
                 .planner_status
@@ -7406,16 +7873,25 @@ impl BarApp {
         if (size - self.requested_size).abs().max_elem() < 0.5 {
             // The compositor sometimes drops a resize, which leaves the expanded controls
             // squeezed into the collapsed window. Ask again while the real size disagrees.
-            let actual = ctx.input(|i| i.viewport().inner_rect.map(|rect| rect.size()));
-            let mismatched = actual.is_some_and(|actual| (actual - size).abs().max_elem() > 2.0);
+            // `viewport().inner_rect` is always empty on Wayland; the drawable area is not.
+            let actual = ctx.input(|i| i.viewport_rect().size());
+            let mismatched = (actual - size).abs().max_elem() > 1.0;
+            let elapsed = now.saturating_duration_since(self.requested_at);
             if !mismatched {
-                self.resize_retries = 0;
+                // winit applies a Wayland resize locally before the compositor can override it,
+                // so only a size that has held ends the retries.
+                if elapsed >= RESIZE_RETRY_DELAY {
+                    self.resize_retries = 0;
+                }
                 return;
+            }
+            if (actual - self.refused_size).abs().max_elem() > 1.0 {
+                self.refused_size = actual;
+                self.resize_retries = 0;
             }
             if self.resize_retries >= MAX_RESIZE_RETRIES {
                 return;
             }
-            let elapsed = now.saturating_duration_since(self.requested_at);
             if elapsed < RESIZE_RETRY_DELAY {
                 ctx.request_repaint_after(RESIZE_RETRY_DELAY.saturating_sub(elapsed));
                 return;
@@ -7429,6 +7905,8 @@ impl BarApp {
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        // Come back to check that the window took the size.
+        ctx.request_repaint_after(RESIZE_RETRY_DELAY);
     }
 }
 
@@ -7642,11 +8120,13 @@ enum Lead {
         filled: bool,
     },
     Spinner,
-    Power,
+    Start,
+    Stop,
+    Pane(BarPane),
     Send,
     /// Window expand and collapse: points down when closed, up when open.
     Expand {
-        open: bool,
+        progress: f32,
     },
     Cross,
     Mic {
@@ -7689,8 +8169,16 @@ impl ButtonSpec {
         font: 12.5,
         height: 28.0,
         min_width: 0.0,
-        pad: 12.0,
+        pad: 10.0,
         radius: 14,
+    };
+    /// Wide enough for Connect, Cancel and Stop, so the button keeps its place.
+    const SESSION: Self = Self {
+        font: 13.5,
+        height: 32.0,
+        min_width: 104.0,
+        pad: 14.0,
+        radius: 16,
     };
     const SEGMENT: Self = Self {
         font: 12.0,
@@ -7762,6 +8250,8 @@ fn button_raw(
     let icon_width = match lead {
         Lead::None => 0.0,
         Lead::Eye { .. } => 13.0,
+        Lead::Start | Lead::Stop | Lead::Pane(_) => 14.0,
+        Lead::Spinner if !label.is_empty() => 13.0,
         _ => LEAD_SIZE,
     };
     let lead_width = match lead {
@@ -7813,21 +8303,25 @@ fn button_raw(
             Lead::Spinner => egui::Spinner::new()
                 .color(tint.text)
                 .paint_at(ui, egui::Rect::from_center_size(center, Vec2::splat(13.0))),
-            Lead::Power => {
-                // An open ring with a bar through the gap: the standard power symbol.
-                let stroke = Stroke::new(1.6, tint.text);
-                let ring: Vec<Pos2> = (0..=20)
-                    .map(|i| {
-                        let angle = (-55.0 + 290.0 * i as f32 / 20.0).to_radians();
-                        center + Vec2::new(5.2 * angle.cos(), 0.6 + 5.2 * angle.sin())
-                    })
-                    .collect();
-                painter.add(egui::Shape::line(ring, stroke));
-                painter.line_segment(
-                    [center + Vec2::new(0.0, -6.2), center + Vec2::new(0.0, -0.4)],
-                    stroke,
+            Lead::Start => {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        center + Vec2::new(-3.0, -5.0),
+                        center + Vec2::new(5.5, 0.0),
+                        center + Vec2::new(-3.0, 5.0),
+                    ],
+                    tint.text,
+                    Stroke::new(1.5, tint.text),
+                ));
+            }
+            Lead::Stop => {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(center, Vec2::splat(11.0)),
+                    CornerRadius::same(3),
+                    tint.text,
                 );
             }
+            Lead::Pane(pane) => paint_pane_icon(painter, center, tint.text, pane),
             Lead::Send => {
                 let stroke = Stroke::new(1.6, tint.text);
                 painter.line_segment(
@@ -7843,8 +8337,8 @@ fn button_raw(
                     stroke,
                 ));
             }
-            Lead::Expand { open } => {
-                let dy = if open { -2.0 } else { 2.0 };
+            Lead::Expand { progress } => {
+                let dy = 2.0 - 4.0 * progress.clamp(0.0, 1.0);
                 let points = vec![
                     center + Vec2::new(-4.0, -dy),
                     center + Vec2::new(0.0, dy),
@@ -8109,6 +8603,43 @@ fn paint_wave(painter: &egui::Painter, center: Pos2, color: Color32, level: f32)
     }
 }
 
+fn paint_pane_icon(painter: &egui::Painter, center: Pos2, color: Color32, pane: BarPane) {
+    let stroke = Stroke::new(1.4, color);
+    let at = |x, y| center + Vec2::new(x, y);
+    let line = |from: Pos2, to: Pos2| {
+        painter.line_segment([from, to], stroke);
+    };
+    match pane {
+        BarPane::Context => {
+            let page = egui::Rect::from_center_size(center, Vec2::new(12.0, 14.0));
+            painter.rect_stroke(page, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            line(at(-3.0, -2.0), at(3.0, -2.0));
+            line(at(-3.0, 1.5), at(1.0, 1.5));
+        }
+        BarPane::Planner => {
+            painter.circle_stroke(at(-5.0, 4.0), 2.0, stroke);
+            painter.circle_stroke(at(5.0, -4.0), 2.0, stroke);
+            painter.add(egui::Shape::line(
+                vec![at(-5.0, 2.0), at(-5.0, 0.0), at(5.0, 0.0), at(5.0, -2.0)],
+                stroke,
+            ));
+        }
+        BarPane::Log => {
+            for y in [-4.0, 0.0, 4.0] {
+                painter.circle_filled(at(-5.5, y), 1.0, color);
+                line(at(-2.0, y), at(6.0, y));
+            }
+        }
+        BarPane::Settings => {
+            for (x, y) in [(2.0, -3.0), (-2.0, 3.0)] {
+                line(at(-7.0, y), at(x - 2.0, y));
+                line(at(x + 2.0, y), at(7.0, y));
+                painter.circle_stroke(at(x, y), 1.9, stroke);
+            }
+        }
+    }
+}
+
 fn paint_eye(painter: &egui::Painter, center: Pos2, color: Color32, visible: bool) {
     let stroke = Stroke::new(1.5, color);
     let rx = 6.2;
@@ -8200,11 +8731,67 @@ fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState, level: f32) -> e
     response.on_hover_text(hint)
 }
 
+// Animate only the indicator. Moving or resizing the native window on
+// interpolated frames can put Stop under a pointer aimed at another button.
+fn disclosure_progress(ctx: &egui::Context, expanded: bool, seconds: f32) -> f32 {
+    disclosure_progress_with_enabled(ctx, expanded, seconds, client_area_animation_enabled())
+}
+
+fn client_area_animation_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut animate = 0_i32;
+        // SAFETY: this query writes a BOOL into the supplied local variable.
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                std::ptr::addr_of_mut!(animate).cast(),
+                0,
+            ) != 0
+                && animate != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn disclosure_progress_with_enabled(
+    ctx: &egui::Context,
+    expanded: bool,
+    seconds: f32,
+    enabled: bool,
+) -> f32 {
+    // Always feed egui's animation manager (using 0.0 when disabled) so
+    // re-enabling animations later never interpolates from a stale state.
+    let duration = if enabled && seconds > 0.0 {
+        seconds.min(MAX_DISCLOSURE_ANIMATION_SECS)
+    } else {
+        0.0
+    };
+    ctx.animate_bool_with_time(disclosure_id(), expanded, duration)
+}
+
 fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> egui::Response {
     if state.connection == ConnectionState::Disconnected {
         if state.sign_in.is_in_progress() {
             return round_button(ui, p.secondary_tint(), Lead::Spinner, "Cancel")
                 .on_hover_text("Cancel ChatGPT sign-in");
+        }
+        if state.history.busy() {
+            return round_button_enabled(
+                ui,
+                p.secondary_tint(),
+                Lead::Spinner,
+                false,
+                "Local history",
+            )
+            .on_disabled_hover_text("Wait for local history before connecting");
         }
         if state.needs_sign_in() {
             return button(
@@ -8218,15 +8805,20 @@ fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> e
             .on_hover_text("Sign in with ChatGPT to connect");
         }
     }
-    session_button(ui, p, state.connection)
+    session_button(ui, p, state.connection, state.expanded)
 }
 
-fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egui::Response {
+fn session_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    state: ConnectionState,
+    expanded: bool,
+) -> egui::Response {
     let (label, tint, lead, hint) = match state {
         ConnectionState::Disconnected => (
             "Connect",
             p.primary_tint(),
-            Lead::Power,
+            Lead::Start,
             "Start a Skydive session",
         ),
         ConnectionState::Connecting => (
@@ -8238,17 +8830,22 @@ fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egu
         ConnectionState::Connected => (
             "Stop",
             p.danger_tint(),
-            Lead::Power,
+            Lead::Stop,
             "Stop the session, release input and clear the overlay (Esc twice)",
         ),
         ConnectionState::Demo => (
             "Stop",
             p.danger_tint(),
-            Lead::Power,
+            Lead::Stop,
             "Stop the local overlay preview",
         ),
     };
-    round_button(ui, tint, lead, label).on_hover_text(hint)
+    let response = if expanded {
+        button(ui, label, tint, lead, true, ButtonSpec::SESSION)
+    } else {
+        round_button(ui, tint, lead, label)
+    };
+    response.on_hover_text(hint)
 }
 
 /// An icon-only circular button that keeps its spoken name for assistive technology.
@@ -8413,6 +9010,11 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
 
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Blend the antialiased edge inside the region against the panel stroke.
+        #[cfg(windows)]
+        if self.windows_region.is_applied() {
+            return self.palette.border.to_normalized_gamma_f32();
+        }
         [0.0; 4]
     }
 
@@ -8424,6 +9026,7 @@ impl eframe::App for BarApp {
             }
         }
         self.drain_events(ctx);
+        self.poll_usage(ctx);
 
         if self.state.base_opts.idle_timeout.is_some()
             && self.state.connection == ConnectionState::Connected
@@ -8472,6 +9075,10 @@ impl eframe::App for BarApp {
         let p = self.palette;
         self.drain_events(&ctx);
 
+        #[cfg(target_os = "linux")]
+        if let Some(placement) = &mut self.hyprland_placement {
+            placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
+        }
         let now = Instant::now();
         self.position_tracker
             .observe(ctx.input(|i| i.viewport().outer_rect), now);
@@ -8532,15 +9139,13 @@ impl eframe::App for BarApp {
         }
 
         let expanded = self.state.expanded;
-        // The window is transparent; the rounded panel is the only visible surface.
+        self.keep_prompt_focus = false;
+        #[cfg(windows)]
+        self.windows_region.sync(_frame, &ctx, BAR_RADIUS);
         let panel_frame = Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(if expanded {
-                PANEL_RADIUS
-            } else {
-                PILL_RADIUS
-            }))
+            .corner_radius(CornerRadius::same(BAR_RADIUS))
             .inner_margin(if expanded {
                 Margin::symmetric(14, 12)
             } else {
@@ -8573,6 +9178,10 @@ impl eframe::App for BarApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "linux")]
+        {
+            self.hyprland_placement = None;
+        }
         #[cfg(windows)]
         self.windows_drag.detach();
         if self.state.settings.dirty_since.is_some() {
@@ -8665,6 +9274,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     );
 
     let relaunch_after_exit: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    #[cfg(windows)]
+    let hotkeys = windows_shortcuts::on_message(event_tx.clone(), repaint.clone());
     let driver = spawn_driver(
         &runtime,
         opts.clone(),
@@ -8692,7 +9303,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let initial_position = restored_position.map(|p| BarPosition { x: p.x, y: p.y });
     let mut viewport = ViewportBuilder::default()
         .with_title("freefall")
-        .with_app_id("freefall-bar")
+        .with_app_id(BAR_APP_ID)
         .with_icon(icon)
         .with_inner_size(initial_size)
         .with_min_inner_size(initial_size)
@@ -8705,12 +9316,17 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         viewport = viewport.with_position(pos);
     }
     let native_options = eframe::NativeOptions {
+        #[cfg(windows)]
+        event_loop_builder: Some(hotkeys),
         viewport,
         ..Default::default()
     };
 
     let palette = Palette::for_theme(opts.bar_theme());
     let shutdown_tx = action_tx.clone();
+    #[cfg(target_os = "linux")]
+    let placement = (is_wayland_window_session() && current_compositor() == Compositor::Hyprland)
+        .then(|| hyprland::start(&runtime));
     let ui_result = eframe::run_native(
         "freefall",
         native_options,
@@ -8744,7 +9360,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 mark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
-            Ok(Box::new(BarApp::new(
+            #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_mut))]
+            let mut app = BarApp::new(
                 opts,
                 wordmark_light,
                 wordmark_dark,
@@ -8755,7 +9372,17 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 state_path,
                 initial_position,
                 tray,
-            )))
+            );
+            #[cfg(target_os = "linux")]
+            {
+                app.hyprland_placement = placement;
+            }
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window() {
+                app.windows_region
+                    .sync_initial(window, cc.egui_ctx.pixels_per_point(), BAR_RADIUS);
+            }
+            Ok(Box::new(app))
         }),
     );
 
@@ -9217,6 +9844,44 @@ mod tests {
     }
 
     #[test]
+    fn pause_is_scoped_to_the_current_windows_connection() {
+        for mode in ["linux", "ios", "android", "sandbox"] {
+            let mut state =
+                BarState::new(Options::parse_from(["freefall", "--mode", mode, "--bar"]));
+            state.apply_event(SessionEvent::State(ConnectionState::Connected));
+            assert_eq!(state.toggle_actions(), None);
+        }
+        let mut state = BarState::new(Options::parse_from([
+            "freefall", "--mode", "windows", "--bar",
+        ]));
+        assert_eq!(state.toggle_actions(), None);
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        let prompt =
+            ConfirmRequest::from_command("confirm", &serde_json::json!({"title":"Continue?"}));
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(prompt.clone())));
+        assert_eq!(state.toggle_actions(), Some(BarAction::PauseActions(true)));
+        assert_eq!(state.action_control, ActionControl::Pausing);
+        assert!(state.respond_confirm(true).is_none());
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(prompt)));
+        assert!(state.pending_confirm.is_none());
+        assert_eq!(state.toggle_actions(), None);
+        state.apply_event(SessionEvent::ActionsPaused(true));
+        assert_eq!(state.action_control, ActionControl::Paused);
+        assert_eq!(state.connection, ConnectionState::Connected);
+        assert_eq!(state.toggle_actions(), Some(BarAction::PauseActions(false)));
+        assert_eq!(state.toggle_actions(), None);
+        state.apply_event(SessionEvent::ActionsPaused(false));
+        assert_eq!(state.toggle_actions(), Some(BarAction::PauseActions(true)));
+        assert_eq!(
+            state.trigger_emergency_stop("Stop"),
+            BarAction::EmergencyStop
+        );
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_event(SessionEvent::ActionsPaused(true));
+        assert_eq!(state.action_control, ActionControl::Running);
+    }
+
+    #[test]
     fn bar_state_applies_session_events_and_keeps_full_log() {
         let opts = Options::parse_from(["freefall", "--bar"]);
         let mut state = BarState::new(opts);
@@ -9334,19 +9999,52 @@ mod tests {
     }
 
     #[test]
-    fn windows_input_grace_preserves_defaults_and_explicit_zero() -> Result<()> {
+    fn windows_input_pause_is_opt_in_and_round_trips() -> Result<()> {
         let opts = Options::parse_from(["freefall", "--mode", "windows"]);
+        assert!(opts.loaded_config.input_grace().is_zero());
         let mut s = SettingsEditor::from_options(&opts);
         assert_eq!(s.to_config_file()?.windows_input_grace_ms, None);
-        for ms in [0, 250, 10000] {
+        for ms in [250, crate::config::SUGGESTED_INPUT_GRACE_MS, 10000] {
             s.windows_input_grace_ms = ms;
             let saved = s.to_config_file()?;
             let parsed: ConfigFile = toml::from_str(&toml::to_string(&saved)?)?;
-            assert_eq!(parsed.windows_input_grace_ms, Some(ms));
+            assert_eq!(parsed.input_grace(), Duration::from_millis(ms));
         }
         s.windows_input_grace_ms = 10001;
         assert!(s.to_config_file().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn local_input_shows_in_both_layouts_without_resizing_the_bar() {
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["freefall", "--bar", "--mode", "windows"]);
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        app.state.connection = ConnectionState::Connected;
+        app.state.live_mic = Some(true);
+        let text = |app: &mut BarApp| {
+            let now = Instant::now();
+            run_bar_frame(&ctx, app, now, 0.0, vec![])
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        let width = app.target_bar_width();
+        app.state.apply_event(SessionEvent::LocalInput(true));
+        assert!(text(&mut app).contains("Paused for you…"));
+        assert_eq!(app.target_bar_width(), width);
+        app.state.expanded = true;
+        assert!(text(&mut app).contains("Paused while you work"));
+        app.state.apply_event(SessionEvent::LocalInput(false));
+        assert!(text(&mut app).contains("Listening"));
+        app.state.apply_event(SessionEvent::LocalInput(true));
+        app.state.on_session_disconnected(true);
+        assert!(!app.state.local_input);
     }
 
     #[test]
@@ -10258,6 +10956,28 @@ mod tests {
         state.apply_saved_config(&saved);
         assert!(state.overlay);
         assert!(state.session_options(None).overlay());
+        Ok(())
+    }
+
+    #[test]
+    fn action_speed_is_independent_of_reasoning_and_capture_rate() -> Result<()> {
+        use crate::config::ActionSpeed;
+        let mut s =
+            SettingsEditor::from_options(&Options::parse_from(["freefall", "--mode", "windows"]));
+        let defaults = s.to_config_file()?;
+        assert!(defaults.windows_action_speed.is_none());
+        for mode in [
+            ActionSpeed::Balanced,
+            ActionSpeed::Deliberate,
+            ActionSpeed::Fast,
+        ] {
+            s.windows_action_speed = mode;
+            let cfg: ConfigFile = toml::from_str(&toml::to_string(&s.to_config_file()?)?)?;
+            assert_eq!(cfg.windows_action_speed.unwrap_or_default(), mode);
+            assert_eq!(cfg.reasoning_effort, defaults.reasoning_effort);
+            assert_eq!(cfg.fps, defaults.fps);
+        }
+        assert!(toml::from_str::<ConfigFile>("windows_action_speed='invalid'").is_err());
         Ok(())
     }
 
@@ -11972,6 +12692,416 @@ mod tests {
         Ok(())
     }
 
+    fn find_toggle_center(shapes: &[egui::epaint::ClippedShape]) -> Pos2 {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Path(path)
+                    if path.points.len() == 3
+                        && !path.closed
+                        && (path.points[2].x - path.points[0].x - 8.0).abs() < 0.5 =>
+                {
+                    let center = Pos2::new(
+                        (path.points[0].x + path.points[2].x) * 0.5,
+                        (path.points[0].y + path.points[1].y) * 0.5,
+                    );
+                    Some(center)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("expected disclosure chevron path in rendered bar")
+    }
+
+    fn run_bar_frame(
+        ctx: &egui::Context,
+        app: &mut BarApp,
+        now: Instant,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let expanded = app.state.expanded;
+        app.keep_prompt_focus = false;
+        let width = app.target_bar_width();
+        let height = if expanded { 240.0 } else { 72.0 };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(width, height),
+                )),
+                focused: true,
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let frame = Frame::new()
+                    .fill(app.palette.panel)
+                    .stroke(Stroke::new(1.0, app.palette.border))
+                    .corner_radius(CornerRadius::same(BAR_RADIUS))
+                    .inner_margin(if expanded {
+                        Margin::symmetric(14, 12)
+                    } else {
+                        Margin::symmetric(8, 8)
+                    });
+                egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                    if expanded {
+                        app.expanded_ui(ui, ctx, now);
+                    } else {
+                        app.collapsed_ui(ui, ctx, now);
+                    }
+                });
+            },
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn prompt_focus_selection_and_undo_survive_toggle_click_in_both_layouts() {
+        use egui::text::{CCursor, CCursorRange};
+
+        let now = Instant::now();
+        for surrender_mode in [
+            egui::SurrenderFocusOn::Clicks,
+            egui::SurrenderFocusOn::Presses,
+        ] {
+            for theme in ["light", "dark"] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.input_options.surrender_focus_on = surrender_mode);
+                let opts = Options::parse_from(["freefall", "--bar", "--bar-theme", theme]);
+                let (mut app, _actions) = test_bar_app(&ctx, opts);
+                configure_visuals(&ctx, &app.palette);
+                let base_draft = "未发送 ".repeat(80);
+                app.state.prompt_draft = base_draft.clone();
+                let id = prompt_id();
+
+                // Frame 0: render collapsed bar and focus the prompt at the end.
+                let mut time = 0.0;
+                let _ = run_bar_frame(&ctx, &mut app, now, time, vec![]);
+                ctx.memory_mut(|m| m.request_focus(id));
+                let end = app.state.prompt_draft.chars().count();
+                let mut editor = TextEdit::load_state(&ctx, id).expect("prompt state");
+                editor
+                    .cursor
+                    .set_char_range(Some(CCursorRange::one(CCursor::new(end))));
+                TextEdit::store_state(&ctx, id, editor);
+
+                // Frame 1: type extra text so undo history is populated and horizontal scroll advances.
+                time += 0.5;
+                let _ = run_bar_frame(
+                    &ctx,
+                    &mut app,
+                    now,
+                    time,
+                    vec![egui::Event::Text("结尾".into())],
+                );
+                let expected_draft = format!("{base_draft}结尾");
+                assert_eq!(app.state.prompt_draft, expected_draft);
+                assert!(ctx.memory(|m| m.has_focus(id)));
+
+                // Select a range near the end so both selection and scroll offset are non-trivial.
+                let total_chars = app.state.prompt_draft.chars().count();
+                let selection =
+                    CCursorRange::two(CCursor::new(total_chars - 4), CCursor::new(total_chars - 1));
+                let mut editor = TextEdit::load_state(&ctx, id).expect("prompt state");
+                editor.cursor.set_char_range(Some(selection));
+                TextEdit::store_state(&ctx, id, editor);
+
+                // Frame 2: paint with the selection applied.
+                time += 0.1;
+                let mut out = run_bar_frame(&ctx, &mut app, now, time, vec![]);
+                assert!(ctx.memory(|m| m.has_focus(id)));
+
+                // Click the real toggle button twice: collapsed -> expanded -> collapsed,
+                // across different scale factors.
+                for (step, (scale, expected_expanded)) in
+                    [(1.5, true), (2.0, false)].into_iter().enumerate()
+                {
+                    let toggle_pos = find_toggle_center(&out.shapes);
+                    ctx.set_pixels_per_point(scale);
+
+                    // Press on toggle.
+                    time += 0.05;
+                    run_bar_frame(
+                        &ctx,
+                        &mut app,
+                        now,
+                        time,
+                        vec![
+                            egui::Event::PointerMoved(toggle_pos),
+                            egui::Event::PointerButton {
+                                pos: toggle_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                    assert!(
+                        ctx.memory(|m| m.has_focus(id)),
+                        "prompt lost focus on toggle press (step {step}, theme {theme}, mode {surrender_mode:?})"
+                    );
+
+                    // Release on toggle (triggers toggle.clicked()).
+                    time += 0.05;
+                    run_bar_frame(
+                        &ctx,
+                        &mut app,
+                        now,
+                        time,
+                        vec![
+                            egui::Event::PointerMoved(toggle_pos),
+                            egui::Event::PointerButton {
+                                pos: toggle_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed: false,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                    assert_eq!(app.state.expanded, expected_expanded);
+                    assert!(
+                        ctx.memory(|m| m.has_focus(id)),
+                        "prompt lost focus on toggle click frame (step {step}, theme {theme}, mode {surrender_mode:?})"
+                    );
+
+                    // Next frame renders the new layout.
+                    time += 0.05;
+                    out = run_bar_frame(&ctx, &mut app, now, time, vec![]);
+                    assert!(
+                        ctx.memory(|m| m.has_focus(id)),
+                        "prompt lost focus after layout switch (step {step}, theme {theme}, mode {surrender_mode:?})"
+                    );
+                    let editor = TextEdit::load_state(&ctx, id).expect("prompt state");
+                    let range = editor.cursor.char_range().expect("cursor range");
+                    assert_eq!(
+                        range.as_sorted_char_range(),
+                        selection.as_sorted_char_range()
+                    );
+                    assert_eq!(app.state.prompt_draft, expected_draft);
+                }
+
+                // Undo still reverses the edit performed before the layout switches.
+                time += 0.05;
+                run_bar_frame(
+                    &ctx,
+                    &mut app,
+                    now,
+                    time,
+                    vec![egui::Event::Key {
+                        key: Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    }],
+                );
+                assert_eq!(app.state.prompt_draft, base_draft);
+            }
+        }
+    }
+
+    #[test]
+    fn toggle_click_does_not_steal_focus_when_prompt_was_unfocused() {
+        let now = Instant::now();
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let (mut app, _actions) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+        let id = prompt_id();
+
+        let mut time = 0.0;
+        let mut out = run_bar_frame(&ctx, &mut app, now, time, vec![]);
+        assert!(!ctx.memory(|m| m.has_focus(id)));
+
+        for expected_expanded in [true, false] {
+            let toggle_pos = find_toggle_center(&out.shapes);
+            time += 0.05;
+            run_bar_frame(
+                &ctx,
+                &mut app,
+                now,
+                time,
+                vec![
+                    egui::Event::PointerMoved(toggle_pos),
+                    egui::Event::PointerButton {
+                        pos: toggle_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            time += 0.05;
+            run_bar_frame(
+                &ctx,
+                &mut app,
+                now,
+                time,
+                vec![
+                    egui::Event::PointerMoved(toggle_pos),
+                    egui::Event::PointerButton {
+                        pos: toggle_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert_eq!(app.state.expanded, expected_expanded);
+            time += 0.05;
+            out = run_bar_frame(&ctx, &mut app, now, time, vec![]);
+            assert!(
+                !ctx.memory(|m| m.has_focus(id)),
+                "toggle click must not steal focus onto an unfocused prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn status_hover_shows_single_tooltip_only_when_elided() {
+        let run_hover_case = |status: &str, viewport_width: f32| -> (usize, f32) {
+            let ctx = egui::Context::default();
+            let mut label_center = Pos2::ZERO;
+            let mut tooltip_texts = 0usize;
+            let mut tooltip_max_width = 0.0f32;
+            for (step, time) in [0.0, 0.1, 1.0, 1.1].into_iter().enumerate() {
+                let events = if step == 1 {
+                    vec![egui::Event::PointerMoved(label_center)]
+                } else {
+                    vec![]
+                };
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(viewport_width, 120.0),
+                        )),
+                        focused: true,
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let scope = ui.scope(|ui| {
+                                BarApp::show_status(ui, RichText::new(status).size(12.0));
+                            });
+                            label_center = scope.response.rect.center();
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+                if step == 3 {
+                    let tooltip_shapes: Vec<_> = out
+                        .shapes
+                        .iter()
+                        .filter(|s| {
+                            if let egui::Shape::Text(t) = &s.shape {
+                                t.galley.job.text == status
+                            } else {
+                                false
+                            }
+                        })
+                        .collect();
+                    // The label itself renders the status text once (when non-empty);
+                    // each active tooltip adds another text shape with the full text.
+                    let label_occurrences = usize::from(!status.is_empty());
+                    tooltip_texts = tooltip_shapes.len().saturating_sub(label_occurrences);
+                    for s in tooltip_shapes.iter().skip(label_occurrences) {
+                        if let egui::Shape::Text(t) = &s.shape {
+                            tooltip_max_width = tooltip_max_width.max(t.galley.size().x);
+                        }
+                    }
+                }
+            }
+            (tooltip_texts, tooltip_max_width)
+        };
+
+        // Long truncated Unicode status shows exactly one wrapped tooltip within viewport bounds.
+        let long = "长提示 ".repeat(40);
+        let (count, width) = run_hover_case(&long, BAR_WIDTH_COMPACT);
+        assert_eq!(count, 1, "truncated status must show exactly one tooltip");
+        assert!(
+            width <= BAR_WIDTH_COMPACT - 24.0 + 1.0,
+            "tooltip text width {width} must fit inside compact bar"
+        );
+
+        // Multi-line status truncated to a single row also shows one tooltip.
+        let (multiline_count, _) = run_hover_case("Line one\nLine two", BAR_WIDTH_COMPACT);
+        assert_eq!(
+            multiline_count, 1,
+            "multiline truncated status must show one tooltip"
+        );
+
+        // Short status that fits without truncation does not show a redundant tooltip.
+        let (short_count, _) = run_hover_case("Connected", BAR_WIDTH_COMPACT);
+        assert_eq!(
+            short_count, 0,
+            "non-truncated status must not show a hover tooltip"
+        );
+
+        // Empty status renders nothing and shows no tooltip.
+        let (empty_count, _) = run_hover_case("", BAR_WIDTH_COMPACT);
+        assert_eq!(empty_count, 0, "empty status must not show a hover tooltip");
+    }
+
+    #[test]
+    fn disclosure_progress_animates_and_respects_disabled_or_zero_duration() {
+        let ctx = egui::Context::default();
+        let step = |time: f64, expanded: bool, seconds: f32, enabled: bool| -> (f32, Duration) {
+            let mut progress = 0.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    ..Default::default()
+                },
+                |_| {
+                    progress = disclosure_progress_with_enabled(&ctx, expanded, seconds, enabled);
+                },
+            );
+            out.textures_delta.clear();
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|vp| vp.repaint_delay)
+                .unwrap_or(Duration::MAX);
+            (progress, delay)
+        };
+
+        // Initial collapsed state settles at 0.0 with no animation repaint.
+        let (p0, _) = step(0.0, false, 0.15, true);
+        assert_eq!(p0, 0.0);
+
+        // Toggling open with animation enabled interpolates smoothly and requests repaints.
+        let (mid, delay) = step(0.05, true, 0.15, true);
+        assert!(mid > 0.0 && mid < 1.0, "expected mid-animation, got {mid}");
+        assert_eq!(delay, Duration::ZERO);
+
+        // Advances to 1.0 once duration elapses.
+        let (done, _) = step(0.5, true, 0.15, true);
+        assert_eq!(done, 1.0);
+
+        // Zero, negative, NaN durations and disabled flag snap immediately without repainting.
+        for (expanded, seconds, enabled) in [
+            (false, 0.0, true),
+            (true, -0.5, true),
+            (false, f32::NAN, true),
+            (true, 0.15, false),
+        ] {
+            let (p, _) = step(1.0, expanded, seconds, enabled);
+            assert_eq!(p, if expanded { 1.0 } else { 0.0 });
+        }
+
+        // After snapping to `true` while disabled, re-enabling animations stays at 1.0
+        // rather than animating from a stale pre-disabled value.
+        let (resumed, _) = step(1.05, true, 0.15, true);
+        assert_eq!(resumed, 1.0);
+    }
+
     #[test]
     fn prompt_selected_text_stays_opaque() {
         for theme in ["light", "dark"] {
@@ -12057,6 +13187,20 @@ mod tests {
     }
 
     #[test]
+    fn failed_settings_save_restores_shortcut_selectors() {
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let (mut app, _) = test_bar_app(&ctx, opts);
+        app.state.settings.path = None;
+        app.state.settings.windows_stop_hotkey = Some("Ctrl+Alt+S".into());
+        app.state.settings.windows_show_hotkey = Some("Ctrl+Alt+F".into());
+        app.save_settings_now(&ctx);
+        assert!(matches!(app.state.settings.status, SaveStatus::Error(_)));
+        assert!(app.state.settings.windows_stop_hotkey.is_none());
+        assert!(app.state.settings.windows_show_hotkey.is_none());
+    }
+
+    #[test]
     fn settings_general_fits_within_narrow_bar_width() {
         let opts = Options::parse_from(["freefall", "--bar", "--mode", "sandbox"]);
         let ctx = egui::Context::default();
@@ -12116,12 +13260,10 @@ mod tests {
         let target = Vec2::new(752.0, 180.0);
         let stale = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
         let run_fit = |app: &mut BarApp, actual: Vec2, at: Instant| {
-            let mut input = egui::RawInput::default();
-            input
-                .viewports
-                .entry(egui::ViewportId::ROOT)
-                .or_default()
-                .inner_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, actual));
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, actual)),
+                ..Default::default()
+            };
             let mut out = ctx.run_ui(input, |_| {
                 app.fit_size_at(&ctx, target.x, target.y, at);
             });
@@ -12181,6 +13323,90 @@ mod tests {
     }
 
     #[test]
+    fn fit_size_retry_limit_applies_per_refused_size() {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        let target = Vec2::new(752.0, 180.0);
+        let stale = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
+        let run_fit = |app: &mut BarApp, actual: Vec2, at: Instant| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, actual)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |_| {
+                app.fit_size_at(&ctx, target.x, target.y, at);
+            });
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|vp| vp.commands.contains(&ViewportCommand::InnerSize(target)))
+        };
+
+        // Each request takes effect for one frame before the compositor restores its own size.
+        let t0 = Instant::now();
+        let mut requests = 0;
+        for attempt in 0..u32::from(MAX_RESIZE_RETRIES) * 2 {
+            let at = t0 + RESIZE_RETRY_DELAY * attempt;
+            if run_fit(&mut app, stale, at) {
+                requests += 1;
+                assert!(!run_fit(&mut app, target, at + Duration::from_millis(5)));
+            }
+        }
+        assert_eq!(requests, u32::from(MAX_RESIZE_RETRIES) + 1);
+
+        // Leaving a layout that forced one size, such as tiling, gets a fresh set of retries.
+        let at = t0 + RESIZE_RETRY_DELAY * u32::from(MAX_RESIZE_RETRIES) * 3;
+        assert!(run_fit(&mut app, Vec2::new(410.0, 50.0), at));
+    }
+
+    #[test]
+    fn collapsed_bar_opens_at_its_content_size_and_keeps_it_while_typing() {
+        let opts = Options::parse_from(["freefall", "--bar", "--bar-theme", "dark"]);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+        let initial = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut BarApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, initial)),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            let resized = out.viewport_output.values().any(|vp| {
+                vp.commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, ViewportCommand::InnerSize(_)))
+            });
+            assert!(!resized, "bar asked for {:?}", app.requested_size);
+        };
+
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+
+        let prompt = Pos2::new(80.0, BAR_HEIGHT_INITIAL / 2.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: prompt,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(
+            &mut app,
+            vec![egui::Event::PointerMoved(prompt), button(true)],
+        );
+        run(&mut app, vec![button(false)]);
+        run(&mut app, vec![egui::Event::Text("open the log".into())]);
+        run(&mut app, vec![]);
+        assert_eq!(app.state.prompt_draft, "open the log");
+    }
+
+    #[test]
     fn mic_smoother_stays_idle_during_wake_standby_with_mic_off() {
         let opts = Options::parse_from(["freefall", "--bar", "--no-mic"]);
         let ctx = egui::Context::default();
@@ -12204,6 +13430,25 @@ mod tests {
         assert!(!app.step_mic_smoother(t0 + Duration::from_millis(66)));
         app.state.live_mic = Some(true);
         assert!(app.step_mic_smoother(t0 + Duration::from_millis(99)));
+    }
+
+    #[test]
+    fn expanded_session_button_keeps_its_size_in_every_state() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for state in [
+                ConnectionState::Disconnected,
+                ConnectionState::Connecting,
+                ConnectionState::Connected,
+                ConnectionState::Demo,
+            ] {
+                let size = session_button(ui, &Palette::DARK, state, true).rect.size();
+                let expected = Vec2::new(ButtonSpec::SESSION.min_width, ButtonSpec::SESSION.height);
+                assert_eq!(size, expected, "{state:?}");
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -12266,11 +13511,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let frame = Frame::new()
-                        .fill(app.palette.panel)
-                        .stroke(Stroke::new(1.0, app.palette.border))
-                        .corner_radius(CornerRadius::same(PILL_RADIUS))
-                        .inner_margin(Margin::symmetric(8, 8));
+                    let frame = Frame::new().inner_margin(Margin::symmetric(9, 9));
                     egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                         app.collapsed_ui(ui, &ctx, now);
                     });

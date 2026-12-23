@@ -2,6 +2,21 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Android: **Settings → Custom instructions** saves standing instructions, such as app workflows, preferences or a reply language, and sends them to Skydive with every screen-sharing, virtual display and voice assistant session.
+- Windows: **Settings → General → Local input** (`windows_input_grace_ms`, off by default) pauses desktop actions while you use the mouse or keyboard. Freefall releases held inputs, skips waiting actions and shows the pause in the bar.
+
+### Changed
+- The collapsed control bar keeps its width while you type. It still widens for confirmations, planner questions and sign-in.
+- The control bar uses the Inter font and play and stop icons. The expanded panel labels **Connect** and **Stop**, shows the session status beside the logo and adds icons to the Context, Planner, Log and Settings tabs.
+
+### Fixed
+- On Wayland, the control bar no longer opens cropped or expands to a blank panel when the compositor drops a resize.
+- The Windows control bar no longer shows black wedges outside its rounded corners when collapsed or expanded.
+- Sharing the full workspace on KDE Plasma with several monitors no longer sends every pointer move and click to one monitor. `libei` input now follows the monitor layout. When it cannot tell where the shared area is, such as a KDE rectangular region across several monitors, `--portal-input auto` uses RemoteDesktop D-Bus input instead.
+
 ## [0.15.0]
 
 ### Added

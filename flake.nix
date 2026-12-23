@@ -75,6 +75,7 @@
             install -Dm644 packaging/freefall.png "$out/share/icons/hicolor/256x256/apps/freefall.png"
             install -Dm644 packaging/io.github.colonelpanic8.freefall.appdata.xml \
               "$out/share/metainfo/io.github.colonelpanic8.freefall.appdata.xml"
+            install -Dm644 src/brand/inter/Inter-LICENSE.txt "$out/share/licenses/freefall/Inter-LICENSE.txt"
           '';
           postFixup = ''
             wrapProgram "$out/bin/freefall" \

@@ -40,6 +40,7 @@ class SkydiveSignaling(
     private val virtualDisplay: Boolean = false,
     private val ttsReplies: Boolean = false,
     private val notificationsSummary: () -> String? = { null },
+    private val customInstructions: String = "",
     private val endpointUrl: String = "https://chatgpt.com/realtime/sd",
 ) : SkydiveSignaler {
     enum class Replies(
@@ -148,7 +149,15 @@ class SkydiveSignaling(
                 }
                 put(
                     "context",
-                    SkydivePrompts.context(display, replies, supportsPinch, virtualDisplay, ttsReplies, notificationsSummary()),
+                    SkydivePrompts.context(
+                        display = display,
+                        replies = replies,
+                        supportsPinch = supportsPinch,
+                        virtualDisplay = virtualDisplay,
+                        ttsReplies = ttsReplies,
+                        notificationsSummary = notificationsSummary(),
+                        customInstructions = customInstructions,
+                    ),
                 )
                 if (goal.isNotBlank()) {
                     putJsonArray("input") {

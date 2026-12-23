@@ -38,6 +38,7 @@ struct State {
 pub(crate) struct Takeover {
     state: Mutex<State>,
     pub(crate) release: Notify,
+    began: Notify,
 }
 
 impl Takeover {
@@ -50,6 +51,22 @@ impl Takeover {
         drop(state);
         if entering {
             self.release.notify_one();
+            self.began.notify_one();
+        }
+    }
+
+    /// Reports when each pause starts and ends.
+    pub(crate) async fn watch(&self, mut report: impl FnMut(bool)) -> Result<()> {
+        loop {
+            self.began.notified().await;
+            if self.pause_left(Instant::now()).is_none() {
+                continue;
+            }
+            report(true);
+            while let Some(left) = self.pause_left(Instant::now()) {
+                sleep(left).await;
+            }
+            report(false);
         }
     }
 
@@ -147,6 +164,25 @@ mod tests {
         guard.activity(Instant::now(), grace, 0, 0);
         assert!(!guard.permits(at));
         assert!(guard.release.notified().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn watching_reports_one_pause_for_continuous_input() {
+        let guard = Takeover::default();
+        let grace = Duration::from_millis(60);
+        let mut seen = Vec::new();
+        guard.activity(Instant::now(), grace, 1, 0);
+        let person = async {
+            sleep(grace * 2).await;
+            guard.activity(Instant::now(), grace, 0, 1);
+            guard.activity(Instant::now(), grace, 0, 0);
+            sleep(grace * 5).await;
+        };
+        tokio::select! {
+            _ = guard.watch(|active| seen.push(active)) => {}
+            () = person => {}
+        }
+        assert_eq!(seen, [true, false]);
     }
 
     #[test]

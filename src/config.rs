@@ -21,11 +21,22 @@ pub const CONFIG_TOML_NAME: &str = "config.toml";
 pub const LEGACY_JSON_NAME: &str = "session.json";
 pub const REASONING_EFFORTS: &[&str] = &["none", "xlow", "low", "medium", "high", "xhigh"];
 pub const DEFAULT_REASONING_EFFORT: &str = "low";
-pub const DEFAULT_INPUT_GRACE_MS: u64 = 1500;
+/// The quiet period used when the opt-in Windows input pause is switched on.
+pub const SUGGESTED_INPUT_GRACE_MS: u64 = 1500;
 pub const DEFAULT_FPS: f64 = 10.0;
 pub const DEFAULT_MIC: bool = true;
 pub const DEFAULT_AUTO_UPDATE: bool = true;
 pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
+
+/// How quickly the Windows backend performs pointer, click and typing commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionSpeed {
+    Deliberate,
+    Balanced,
+    #[default]
+    Fast,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -208,6 +219,10 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close_to_tray: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_show_hotkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_stop_hotkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic: Option<bool>,
@@ -238,6 +253,8 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speak_labels: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_reminders: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
@@ -257,16 +274,15 @@ pub struct ConfigFile {
     pub ios_mjpeg_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ios_view: Option<IosView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_action_speed: Option<ActionSpeed>,
     #[serde(skip_serializing_if = "Actions::is_empty")]
     pub(crate) actions: Actions,
 }
 
 impl ConfigFile {
     pub(crate) fn input_grace(&self) -> Duration {
-        Duration::from_millis(
-            self.windows_input_grace_ms
-                .unwrap_or(DEFAULT_INPUT_GRACE_MS),
-        )
+        Duration::from_millis(self.windows_input_grace_ms.unwrap_or_default())
     }
 
     pub fn resolved_wake_config(&self) -> WakeConfig {
@@ -628,6 +644,8 @@ mod tests {
         let mut cfg = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             close_to_tray: Some(true),
+            windows_show_hotkey: Some("Ctrl+Alt+F".into()),
+            windows_stop_hotkey: Some("Ctrl+Alt+S".into()),
             auto_update: Some(false),
             mic: Some(true),
             mic_device: Some("alsa_input.usb-Blue_Yeti-00.mono-fallback".into()),
@@ -643,6 +661,7 @@ mod tests {
             play_audio: Some(true),
             speaker_device: Some("alsa_output.pci-0000_00_1f.3.analog-stereo".into()),
             speak_labels: Some(true),
+            usage_reminders: Some(true),
             reasoning_effort: Some("medium".into()),
             fps: Some(15.0),
             timeout: Some(120.0),
@@ -657,6 +676,7 @@ mod tests {
             ios_wda_url: Some("http://127.0.0.1:8100".into()),
             ios_mjpeg_url: Some("off".into()),
             ios_view: Some(IosView::Text),
+            windows_action_speed: Some(ActionSpeed::Balanced),
             actions: Actions::default(),
         };
         cfg.set_wake_config(&WakeConfig {

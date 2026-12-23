@@ -131,7 +131,13 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
         if (Build.VERSION.SDK_INT < 33) error("Virtual display mode requires Android 13 or later.")
         return virtualOperation(timeoutMillis) {
             try {
-                virtual.acquire(leaseId).runCommand(method, controlJson.parseToJsonElement(params).jsonObject)
+                val display = virtual.acquire(leaseId)
+                display.runCommand(method, controlJson.parseToJsonElement(params).jsonObject) { text, clear ->
+                    // runCommand owns the single pre-dispatch retry for virtual input.
+                    withAutomation(timeoutMillis, method, canRetry = { false }) { automation ->
+                        automation.editFocusedText(display.displayId, text, clear, display::checkOpen)
+                    }
+                }
                 buildJsonObject { put("ok", true) }
             } catch (error: ShizukuPrimitives.Failure) {
                 Log.w(
@@ -211,6 +217,7 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
             encoded
         }.toString()
 
+    @Synchronized
     private fun <T> withAutomation(
         timeoutMillis: Long,
         operation: String,

@@ -66,6 +66,10 @@ object SkydivePrompts {
         "When the phone is locked or spoken replies are enabled, Freefall reads your text1 replies " +
             "aloud with text-to-speech, so keep replies concise and conversational."
 
+    const val LIVE_CUSTOM_INSTRUCTIONS =
+        "The user saved these standing instructions in Freefall for every session. Follow them when " +
+            "they apply to a request, but do not start any task they describe until the user asks for it:"
+
     fun context(
         display: SkydiveDisplay,
         replies: SkydiveSignaling.Replies,
@@ -73,6 +77,7 @@ object SkydivePrompts {
         virtualDisplay: Boolean = false,
         ttsReplies: Boolean = false,
         notificationsSummary: String? = null,
+        customInstructions: String = "",
     ): String {
         val base =
             LIVE_BASE
@@ -98,6 +103,8 @@ object SkydivePrompts {
             add(if (ttsReplies) LIVE_TTS_REPLIES else "The user cannot hear you. Only on-screen replies are available.")
             add(replyInstruction)
             if (supportsPinch) add(LIVE_PINCH)
+            val instructions = customInstructions.trim()
+            if (instructions.isNotEmpty()) add("\n$LIVE_CUSTOM_INSTRUCTIONS\n$instructions")
         }.joinToString("\n")
     }
 }

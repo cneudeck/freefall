@@ -1089,7 +1089,7 @@ mod win_surface {
         pixmap_dirty: Option<(usize, usize)>,
         backing_dirty: Option<(usize, usize)>,
         presented: bool,
-        presented_clear: bool,
+        pub(super) presented_clear: bool,
     }
 
     impl LayeredSurface {
@@ -1117,6 +1117,24 @@ mod win_surface {
             self.presented = false;
             self.presented_clear = false;
             Ok(true)
+        }
+
+        pub(super) fn hit(
+            &self,
+            ink: &Ink,
+            point: (i32, i32),
+            view: Option<View>,
+        ) -> Option<crate::ink::dismiss::Target> {
+            // Most of the desktop is clear. Avoid replaying shapes and
+            // shaping text unless the displayed pixel actually contains ink.
+            let pixel = self
+                .pixmap
+                .as_ref()?
+                .pixel(point.0 as u32, point.1 as u32)?;
+            if self.presented_clear || pixel.alpha() == 0 {
+                return None;
+            }
+            ink.hit(point, self.dimensions, view)
         }
 
         #[cfg(test)]
@@ -1358,6 +1376,40 @@ mod win_surface {
         }
 
         #[test]
+        fn dismissing_a_spanning_shape_updates_both_crops_and_allows_id_reuse() -> Result<()> {
+            let mut ink = Ink::new(200, 100);
+            let mut left = LayeredSurface::new((100, 100))?;
+            let mut right = LayeredSurface::new((200, 200))?;
+            let mut a = vec![0; 100 * 100 * 4];
+            let mut b = vec![0; 200 * 200 * 4];
+            let view = |x| {
+                Some(View {
+                    x,
+                    y: 0.,
+                    width: 100.,
+                    height: 100.,
+                    status: false,
+                })
+            };
+            let shape =
+                json!({"type":"fill","x":80,"y":40,"width":40,"height":20,"drawing_id":"d1"});
+            ink.apply(&shape)?;
+            left.render_view(&ink, view(0.), &mut a)?;
+            right.render_view(&ink, view(100.), &mut b)?;
+            let target = left.hit(&ink, (90, 50), view(0.)).unwrap();
+            assert_eq!(right.hit(&ink, (20, 100), view(100.)), Some(target));
+            assert!(ink.dismiss(target));
+            left.render_view(&ink, view(0.), &mut a)?;
+            right.render_view(&ink, view(100.), &mut b)?;
+            assert!(is_all_zero(&a) && is_all_zero(&b));
+            ink.apply(&shape)?;
+            assert_eq!(left.hit(&ink, (90, 50), view(0.)), None);
+            left.render_view(&ink, view(0.), &mut a)?;
+            assert!(left.hit(&ink, (90, 50), view(0.)).is_some());
+            Ok(())
+        }
+
+        #[test]
         fn resize_invalidates_pixmap_and_requires_full_present() -> Result<()> {
             let mut ink = Ink::new(64, 32);
             let mut surface = LayeredSurface::new((64, 32))?;
@@ -1388,6 +1440,9 @@ mod win_surface {
     }
 }
 
+#[cfg(any(windows, test))]
+mod dismiss;
+
 #[cfg(windows)]
 mod windows_overlay {
     use std::{
@@ -1396,7 +1451,7 @@ mod windows_overlay {
         sync::mpsc as std_mpsc,
     };
 
-    use anyhow::{Result, anyhow};
+    use anyhow::{Context, Result, anyhow};
     use tokio::{runtime::Handle, sync::mpsc};
     use windows_sys::Win32::{
         Foundation::{
@@ -1411,13 +1466,13 @@ mod windows_overlay {
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-            HTTRANSPARENT, HWND_TOPMOST, IsWindow, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-            PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-            UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_APP,
-            WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCHITTEST, WNDCLASSEXW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_POPUP,
+            HTTRANSPARENT, HWND_TOPMOST, IsWindow, KillTimer, MSG, PM_REMOVE, PeekMessageW,
+            PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
+            TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow,
+            UpdateLayeredWindowIndirect, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+            WM_DPICHANGED, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     };
 
@@ -1563,13 +1618,13 @@ mod windows_overlay {
         }
     }
 
-    pub struct WinOverlay {
+    struct Output {
         hwnd: HWND,
+        button: super::dismiss::CloseButton,
         device_name: Option<String>,
         offset: (i32, i32),
         dimensions: (u32, u32),
         view: Option<View>,
-        ink: Ink,
         visible: bool,
         display_available: bool,
         dirty: bool,
@@ -1577,7 +1632,7 @@ mod windows_overlay {
         dib: Option<LayeredDib>,
     }
 
-    impl Drop for WinOverlay {
+    impl Drop for Output {
         fn drop(&mut self) {
             // Release GDI surface resources before destroying the window.
             self.dib = None;
@@ -1589,8 +1644,8 @@ mod windows_overlay {
         }
     }
 
-    impl WinOverlay {
-        pub fn open(screen: Screen, target: WinOverlayTarget) -> Result<Self> {
+    impl Output {
+        fn open(ink: &Ink, target: WinOverlayTarget) -> Result<Self> {
             let (x, y, width, height) = target.rect;
             validate_overlay_dimensions(width, height)?;
             let class_name = wide_null("FreefallOverlayWindow");
@@ -1650,22 +1705,27 @@ mod windows_overlay {
             let surface = LayeredSurface::new((width, height))?;
             let mut overlay = Self {
                 hwnd,
+                button: super::dismiss::CloseButton::new(hwnd),
                 device_name: target.device_name,
                 offset: (x, y),
                 dimensions: (width, height),
                 view: target.view,
-                ink: Ink::new(screen.width, screen.height),
                 visible: true,
                 display_available: true,
                 dirty: true,
                 surface,
                 dib: None,
             };
-            overlay.redraw()?;
+            overlay.redraw(ink)?;
             Ok(overlay)
         }
 
-        fn handle_display_change(&mut self) {
+        fn can_hover(&self) -> bool {
+            self.visible && self.display_available && !self.dirty && !self.surface.presented_clear
+        }
+
+        fn handle_display_change(&mut self, ink: &Ink) {
+            self.button.clear();
             let available: Vec<_> = match crate::backend::capture::Monitor::list_windows_sync() {
                 Ok(list) => list
                     .into_iter()
@@ -1712,7 +1772,7 @@ mod windows_overlay {
                         );
                     }
                     if self.visible
-                        && let Err(e) = self.redraw()
+                        && let Err(e) = self.redraw(ink)
                     {
                         eprintln!("[OVERLAY] Redraw after display change failed: {e:#}");
                     }
@@ -1740,18 +1800,19 @@ mod windows_overlay {
             Ok(self.dib.as_mut().expect("overlay DIB initialized"))
         }
 
-        fn redraw_ink(&mut self) -> Result<()> {
+        fn redraw_ink(&mut self, ink: &Ink) -> Result<()> {
             self.dirty = true;
             if self.visible && self.display_available {
-                self.redraw()?;
+                self.redraw(ink)?;
             }
             Ok(())
         }
 
-        fn set_visible(&mut self, visible: bool) -> Result<()> {
+        fn set_visible(&mut self, visible: bool, ink: &Ink) -> Result<()> {
             if self.visible == visible {
                 return Ok(());
             }
+            self.button.clear();
             self.visible = visible;
             if !self.display_available {
                 unsafe {
@@ -1761,7 +1822,7 @@ mod windows_overlay {
             }
             if visible {
                 if self.dirty {
-                    self.redraw()?;
+                    self.redraw(ink)?;
                 }
                 unsafe {
                     ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -1831,7 +1892,7 @@ mod windows_overlay {
             Ok(())
         }
 
-        fn redraw(&mut self) -> Result<()> {
+        fn redraw(&mut self, ink: &Ink) -> Result<()> {
             let rect = (
                 self.offset.0,
                 self.offset.1,
@@ -1847,7 +1908,7 @@ mod windows_overlay {
                 let dib = self.dib.as_mut().expect("overlay DIB initialized");
                 let action = self
                     .surface
-                    .render_view(&self.ink, self.view, dib.as_bytes_mut())?;
+                    .render_view(ink, self.view, dib.as_bytes_mut())?;
                 (action, dib.mem_dc)
             };
             match action {
@@ -1866,14 +1927,117 @@ mod windows_overlay {
             self.dirty = false;
             Ok(())
         }
+    }
 
-        pub fn run(
+    // All windows belong to this thread. A click and an incoming command can
+    // never mutate different copies of the same video-space drawing.
+    pub struct WinOverlay {
+        ink: Ink,
+        outputs: Vec<Output>,
+        polling: bool,
+    }
+
+    impl WinOverlay {
+        pub(crate) fn open(screen: Screen, targets: Vec<WinOverlayTarget>) -> Result<Self> {
+            let ink = Ink::new(screen.width, screen.height);
+            let outputs = targets
+                .into_iter()
+                .map(|target| {
+                    let rect = target.rect;
+                    Output::open(&ink, target)
+                        .with_context(|| format!("Windows overlay on {rect:?}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Self {
+                ink,
+                outputs,
+                polling: false,
+            })
+        }
+
+        fn update_timer(&mut self) {
+            let active = self.ink.has_targets() && self.outputs.iter().any(Output::can_hover);
+            if active == self.polling {
+                return;
+            }
+            let hwnd = self.outputs[0].hwnd;
+            unsafe {
+                if active {
+                    self.polling = SetTimer(hwnd, 1, 80, None) != 0;
+                    if !self.polling {
+                        eprintln!(
+                            "[OVERLAY] Could not start hover timer: {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                } else {
+                    KillTimer(hwnd, 1);
+                    self.polling = false;
+                }
+            }
+        }
+
+        fn clear_buttons(&mut self) {
+            for output in &mut self.outputs {
+                output.button.clear();
+            }
+        }
+
+        fn update_outputs(
+            &mut self,
+            mut update: impl FnMut(&mut Output, &Ink) -> Result<()>,
+        ) -> Result<()> {
+            // Always update the remaining displays if one presentation fails.
+            let mut result = Ok(());
+            for output in &mut self.outputs {
+                result = result.and(update(output, &self.ink));
+            }
+            result
+        }
+
+        fn handle_request(&mut self, request: Request) {
+            match request {
+                Request::Apply(cmd, reply) => {
+                    self.clear_buttons();
+                    let result = self.ink.apply(&cmd).and_then(|cleared| {
+                        self.update_outputs(Output::redraw_ink)?;
+                        Ok(crate::renderer::Applied { cleared, step: 0 })
+                    });
+                    let _ = reply.send(result);
+                }
+                Request::Status(text, tone, reply) => {
+                    self.clear_buttons();
+                    self.ink.set_status(text, tone.tone());
+                    let _ = reply.send(self.update_outputs(Output::redraw_ink));
+                }
+                Request::Visible(visible, reply) => {
+                    let _ = reply.send(self.update_outputs(|o, ink| o.set_visible(visible, ink)));
+                }
+                Request::Reset(reply) => {
+                    self.clear_buttons();
+                    self.ink.reset();
+                    let _ = reply.send(self.update_outputs(|o, ink| {
+                        o.redraw_ink(ink)?;
+                        o.set_visible(true, ink)
+                    }));
+                }
+                Request::Frame(reply) => {
+                    let _ = reply.send(Err(anyhow!("Use Windows capture backend")));
+                }
+                Request::RawFrame(reply) => {
+                    let _ = reply.send(Err(anyhow!("Use xcap for Windows capture")));
+                }
+            }
+        }
+
+        pub(crate) fn run(
             mut self,
             runtime: &Handle,
             mut requests: mpsc::Receiver<Request>,
         ) -> Result<()> {
             let (tx, rx) = std_mpsc::channel::<Request>();
-            let hwnd_addr = self.hwnd as usize;
+            let hwnd = self.outputs[0].hwnd;
+            let hwnd_addr = hwnd as usize;
             runtime.spawn(async move {
                 while let Some(req) = requests.recv().await {
                     if tx.send(req).is_err() {
@@ -1895,61 +2059,57 @@ mod windows_overlay {
                     if status <= 0 {
                         break;
                     }
+                    if self.polling
+                        && msg.hwnd == hwnd
+                        && msg.message == WM_TIMER
+                        && msg.wParam == 1
+                    {
+                        for output in &mut self.outputs {
+                            if output.can_hover() {
+                                output.button.poll(
+                                    &self.ink,
+                                    &output.surface,
+                                    output.view,
+                                    output.offset,
+                                    output.dimensions,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(output) = self.outputs.iter_mut().find(|o| o.button.handles(&msg)) {
+                        if let Some(target) = output.button.click(&msg) {
+                            self.clear_buttons();
+                            if self.ink.dismiss(target)
+                                && let Err(e) = self.update_outputs(Output::redraw_ink)
+                            {
+                                eprintln!("[OVERLAY] Could not redraw after dismissal: {e:#}");
+                            }
+                            self.update_timer();
+                        }
+                        continue;
+                    }
                     if msg.message == WM_FREEFALL_DISPLAY_CHANGE {
                         let mut extra: MSG = zeroed();
                         while PeekMessageW(
                             &mut extra,
-                            self.hwnd,
+                            msg.hwnd,
                             WM_FREEFALL_DISPLAY_CHANGE,
                             WM_FREEFALL_DISPLAY_CHANGE,
                             PM_REMOVE,
                         ) != 0
                         {}
-                        self.handle_display_change();
+                        if let Some(output) = self.outputs.iter_mut().find(|o| o.hwnd == msg.hwnd) {
+                            output.handle_display_change(&self.ink);
+                        }
+                        self.update_timer();
                         continue;
                     }
                     if msg.message == WM_FREEFALL_REQUEST {
                         while let Ok(request) = rx.try_recv() {
-                            match request {
-                                Request::Apply(cmd, reply) => {
-                                    let result = self.ink.apply(&cmd).and_then(|cleared| {
-                                        self.redraw_ink()
-                                            .map(|_| crate::renderer::Applied { cleared, step: 0 })
-                                    });
-                                    let _ = reply.send(result);
-                                }
-                                Request::Status(text, tone, reply) => {
-                                    self.ink.set_status(text, tone.tone());
-                                    let _ = reply.send(self.redraw_ink());
-                                }
-                                Request::Visible(visible, reply) => {
-                                    let _ = reply.send(self.set_visible(visible));
-                                }
-                                Request::Reset(reply) => {
-                                    self.ink.reset();
-                                    self.dirty = true;
-                                    let was_visible = self.visible;
-                                    self.visible = true;
-                                    let result = if self.display_available {
-                                        let r = self.redraw();
-                                        if r.is_ok() && !was_visible {
-                                            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                                        }
-                                        r
-                                    } else {
-                                        Ok(())
-                                    };
-                                    let _ = reply.send(result);
-                                }
-                                Request::Frame(reply) => {
-                                    let _ = reply.send(Err(anyhow!("Use Windows capture backend")));
-                                }
-                                Request::RawFrame(reply) => {
-                                    let _ =
-                                        reply.send(Err(anyhow!("Use xcap for Windows capture")));
-                                }
-                            }
+                            self.handle_request(request);
                         }
+                        self.update_timer();
                         continue;
                     }
                     TranslateMessage(&msg);
