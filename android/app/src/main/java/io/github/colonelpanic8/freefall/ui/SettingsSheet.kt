@@ -71,6 +71,8 @@ import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
 import io.github.colonelpanic8.freefall.data.ThemeMode
 import io.github.colonelpanic8.freefall.data.TtsMode
+import io.github.colonelpanic8.freefall.tv.PairedTv
+import io.github.colonelpanic8.freefall.tv.TvSetupState
 
 internal fun Context.openOverlayPermissionSettings() {
     try {
@@ -152,6 +154,9 @@ internal fun SettingsSheet(
     onClearOnStopChange: (Boolean) -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onSignOut: () -> Unit,
+    tvs: List<PairedTv>,
+    tvSetup: TvSetupState,
+    tvActions: TvActions,
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -365,6 +370,8 @@ internal fun SettingsSheet(
                     }
                 }
             }
+
+            TvSettings(settings, tvs, tvSetup, tvActions)
 
             // 3. Overlay
             SectionLabel("SKYDIVE OVERLAY")
@@ -797,7 +804,7 @@ internal fun BorderedCard(
 }
 
 @Composable
-private fun SettingSwitchRow(
+internal fun SettingSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,

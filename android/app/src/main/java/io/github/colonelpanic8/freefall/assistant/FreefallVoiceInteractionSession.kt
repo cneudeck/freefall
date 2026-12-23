@@ -335,6 +335,7 @@ internal class AssistantCard(
         val suffix =
             when {
                 state.assistantMode -> " · Voice assistant"
+                state.tvName != null -> " · ${state.tvName}"
                 state.virtualDisplay -> " · Virtual display"
                 else -> ""
             }

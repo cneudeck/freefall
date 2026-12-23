@@ -100,7 +100,8 @@ class SkydiveAgent(
     var effects = 0
         private set
 
-    private val inputSummary get() = if (effects == 1) "1 phone input" else "$effects phone inputs"
+    private val device get() = if (session.television) "TV" else "phone"
+    private val inputSummary get() = if (effects == 1) "1 $device input" else "$effects $device inputs"
     private val idle get() = session.microphoneProblem?.let { "Watching the screen. $it" } ?: "Listening and watching"
     private var uncertain = false
     private var uncertainReason: String? = null
@@ -164,7 +165,7 @@ class SkydiveAgent(
                 async(start = CoroutineStart.LAZY) {
                     report = onProgress
                     startNanos = nanoTime()
-                    progress(SessionPhase.CONNECTING, "Connecting to the phone screen…")
+                    progress(SessionPhase.CONNECTING, "Connecting to the $device screen…")
                     runExchanges(goal)
                 }
             synchronized(control) {
@@ -207,7 +208,7 @@ class SkydiveAgent(
     private suspend fun runExchanges(goal: String): SessionResult {
         var display = session.connect(goal)
         while (true) {
-            commands = SkydiveCommands(display, supportsPinch = session.supportsPinch)
+            commands = SkydiveCommands(display, session.supportsPinch, session.television)
             connected = true
             try {
                 return receiveCommands()
@@ -271,7 +272,7 @@ class SkydiveAgent(
     ) = if (uncertain) {
         SessionResult(
             SessionOutcome.UNKNOWN,
-            uncertainReason ?: "Freefall lost the result of a phone input. Check the screen before retrying.",
+            uncertainReason ?: "Freefall lost the result of a $device input. Check the screen before retrying.",
             effects,
             steps.toList(),
             latestReply,
@@ -287,7 +288,7 @@ class SkydiveAgent(
     private fun failure(reason: String) =
         result(
             SessionOutcome.FAILED,
-            if (effects > 0) "$reason Earlier inputs ($effects) may have changed the phone." else reason,
+            if (effects > 0) "$reason Earlier inputs ($effects) may have changed the $device." else reason,
         )
 
     private fun disconnected(event: JsonObject? = null): SessionResult {
@@ -489,7 +490,7 @@ class SkydiveAgent(
                     if (drawing) skippedDrawings++
                     steps += PhoneActionStep(steps.size + 1, kind, skipped, "unsupported")
                     if (++unsupported >= UNSUPPORTED_LIMIT) {
-                        terminal = failure("Skydive sent $UNSUPPORTED_LIMIT inputs in a row that this phone cannot perform.")
+                        terminal = failure("Skydive sent $UNSUPPORTED_LIMIT inputs in a row that this $device cannot perform.")
                     } else if (!drawing || command.displayText() == null) {
                         progress(SessionPhase.LISTENING, skipped)
                     }
@@ -531,6 +532,7 @@ class SkydiveAgent(
             answers++
             latestReply = it
             session.showReply(it)
+            session.showAnswer(it)
             spoken(it)
         }
         if (mark != null) {
@@ -582,6 +584,10 @@ class SkydiveAgent(
             uncertain = error.inputUncertain
             uncertainReason = error.message?.takeIf { error.inputUncertain && it.isNotBlank() }
             status = if (error.inputUncertain) "outcome_unknown" else "not_dispatched"
+            throw error
+        } catch (error: SkydiveRejected) {
+            uncertain = false
+            status = "not_dispatched"
             throw error
         } finally {
             steps +=

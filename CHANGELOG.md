@@ -4,6 +4,9 @@ All notable changes to Freefall are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Android: control an LG webOS TV from the phone. **LG TV…** on the start screen finds TVs on the network and pairs with one, and later sessions can target **This phone** or the TV. TV sessions keep running while the phone is locked and show a live preview with Back, Home and tap controls. **Settings → LG TV** turns off replies on the TV and forgets saved TVs. Shizuku is not needed.
+
 ### Changed
 - Windows sessions use Skydive's Windows keyboard profile, including the Windows key and F1 to F12, instead of the macOS one.
 - Linux, iPhone, Android and LG TV sessions tell Skydive that its built-in macOS instructions do not apply and describe how to open apps, go back and type on that device.
