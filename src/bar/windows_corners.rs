@@ -214,13 +214,11 @@ fn apply_round_rect_region(hwnd: NonZeroIsize, shape: Shape, redraw: bool) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bar::{PANEL_RADIUS, PILL_RADIUS};
+    use crate::bar::BAR_RADIUS;
 
     #[test]
-    fn pill_and_panel_use_different_regions_even_before_resize() {
-        // The first frame after toggling can still have the old physical size.
-        let pill = Shape::from_physical_rect(0, 0, 540, 75, 1.5, PILL_RADIUS).unwrap();
-        let panel = Shape::from_physical_rect(0, 0, 540, 75, 1.5, PANEL_RADIUS).unwrap();
+    fn collapsed_pill_has_half_circle_ends_and_the_panel_keeps_them() {
+        let pill = Shape::from_physical_rect(0, 0, 540, 75, 1.5, BAR_RADIUS).unwrap();
         assert_eq!(
             (
                 pill.left,
@@ -229,19 +227,19 @@ mod tests {
                 pill.bottom_exclusive,
                 pill.diameter
             ),
-            (0, 0, 541, 76, 72)
+            (0, 0, 541, 76, 75)
         );
-        assert_eq!(panel.diameter, 66);
-        assert_ne!(pill, panel);
+        let panel = Shape::from_physical_rect(0, 0, 1128, 263, 1.5, BAR_RADIUS).unwrap();
+        assert_eq!(panel.diameter, pill.diameter);
     }
 
     #[test]
     fn physical_bounds_handle_scales_offsets_clamping_and_invalid_inputs() {
-        let shape = Shape::from_physical_rect(0, 0, 1128, 263, 1.5, PANEL_RADIUS).unwrap();
+        let shape = Shape::from_physical_rect(0, 0, 1128, 263, 1.5, BAR_RADIUS).unwrap();
         assert_eq!((shape.right_exclusive, shape.bottom_exclusive), (1129, 264));
-        for (scale, diameter) in [(1.0, 44), (1.25, 55), (1.75, 77), (2.0, 88)] {
+        for (scale, diameter) in [(1.0, 50), (1.25, 63), (1.75, 88), (2.0, 100)] {
             assert_eq!(
-                Shape::from_physical_rect(0, 0, 1128, 263, scale, PANEL_RADIUS)
+                Shape::from_physical_rect(0, 0, 1128, 263, scale, BAR_RADIUS)
                     .unwrap()
                     .diameter,
                 diameter
@@ -249,7 +247,7 @@ mod tests {
         }
 
         // Non-zero client origin in window coordinates shifts both ends cleanly.
-        let shifted = Shape::from_physical_rect(1, 2, 540, 75, 1.5, PILL_RADIUS).unwrap();
+        let shifted = Shape::from_physical_rect(1, 2, 540, 75, 1.5, BAR_RADIUS).unwrap();
         assert_eq!(
             (
                 shifted.left,
@@ -258,53 +256,53 @@ mod tests {
                 shifted.bottom_exclusive,
                 shifted.diameter
             ),
-            (1, 2, 542, 78, 72)
+            (1, 2, 542, 78, 75)
         );
 
         // Short windows clamp the ellipse diameter to the smaller side.
-        let short = Shape::from_physical_rect(0, 0, 540, 60, 1.5, PILL_RADIUS).unwrap();
+        let short = Shape::from_physical_rect(0, 0, 540, 60, 1.5, BAR_RADIUS).unwrap();
         assert_eq!(short.diameter, 60);
 
         // Zero, negative, non-finite, and overflowing inputs are rejected.
         assert_eq!(
-            Shape::from_physical_rect(0, 0, 0, 75, 1.5, PILL_RADIUS),
+            Shape::from_physical_rect(0, 0, 0, 75, 1.5, BAR_RADIUS),
             None
         );
         assert_eq!(
-            Shape::from_physical_rect(0, 0, 540, 0, 1.5, PILL_RADIUS),
+            Shape::from_physical_rect(0, 0, 540, 0, 1.5, BAR_RADIUS),
             None
         );
         assert_eq!(
-            Shape::from_physical_rect(-1, 0, 540, 75, 1.5, PILL_RADIUS),
+            Shape::from_physical_rect(-1, 0, 540, 75, 1.5, BAR_RADIUS),
             None
         );
         assert_eq!(
-            Shape::from_physical_rect(0, -1, 540, 75, 1.5, PILL_RADIUS),
+            Shape::from_physical_rect(0, -1, 540, 75, 1.5, BAR_RADIUS),
             None
         );
         assert_eq!(
-            Shape::from_physical_rect(0, 0, 540, 75, 0.0, PILL_RADIUS),
+            Shape::from_physical_rect(0, 0, 540, 75, 0.0, BAR_RADIUS),
             None
         );
         assert_eq!(
-            Shape::from_physical_rect(0, 0, 540, 75, -1.5, PILL_RADIUS),
+            Shape::from_physical_rect(0, 0, 540, 75, -1.5, BAR_RADIUS),
             None
         );
         assert_eq!(
-            Shape::from_physical_rect(0, 0, 540, 75, f32::NAN, PILL_RADIUS),
+            Shape::from_physical_rect(0, 0, 540, 75, f32::NAN, BAR_RADIUS),
             None
         );
         assert_eq!(
-            Shape::from_physical_rect(0, 0, 540, 75, f32::INFINITY, PILL_RADIUS),
+            Shape::from_physical_rect(0, 0, 540, 75, f32::INFINITY, BAR_RADIUS),
             None
         );
         assert_eq!(Shape::from_physical_rect(0, 0, 540, 75, 1.5, 0), None);
         assert_eq!(
-            Shape::from_physical_rect(0, 0, i32::MAX, 75, 1.5, PILL_RADIUS),
+            Shape::from_physical_rect(0, 0, i32::MAX, 75, 1.5, BAR_RADIUS),
             None
         );
         assert_eq!(
-            Shape::from_physical_rect(10, 0, i32::MAX - 10, 75, 1.5, PILL_RADIUS),
+            Shape::from_physical_rect(10, 0, i32::MAX - 10, 75, 1.5, BAR_RADIUS),
             None
         );
     }
@@ -313,8 +311,8 @@ mod tests {
     fn region_cache_tracks_application_retries_and_hwnd_changes() {
         let hwnd_a = NonZeroIsize::new(0x1000).unwrap();
         let hwnd_b = NonZeroIsize::new(0x2000).unwrap();
-        let pill = Shape::from_physical_rect(0, 0, 540, 75, 1.5, PILL_RADIUS).unwrap();
-        let panel = Shape::from_physical_rect(0, 0, 720, 400, 1.5, PANEL_RADIUS).unwrap();
+        let pill = Shape::from_physical_rect(0, 0, 540, 75, 1.5, BAR_RADIUS).unwrap();
+        let panel = Shape::from_physical_rect(0, 0, 720, 400, 1.5, BAR_RADIUS).unwrap();
 
         let mut region = BarRegion::default();
         assert!(!region.is_applied());

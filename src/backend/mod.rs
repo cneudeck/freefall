@@ -351,11 +351,9 @@ impl Backend {
         .flatten()
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn use_desktop_input_for_tests(&mut self) {
-        self.input = Input::Windows(Box::new(Windows::new(Monitor::default_for(
-            Compositor::Windows,
-        ))));
+        self.input = Input::Windows(Box::new(windows::recording_input()));
     }
 
     pub async fn execute(&mut self, cmd: &Value) -> Result<()> {

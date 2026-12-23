@@ -702,6 +702,10 @@ impl Options {
             .unwrap_or_default()
     }
 
+    pub(crate) fn can_pause_actions(&self) -> bool {
+        self.bar && self.mode == Mode::Windows
+    }
+
     pub(crate) fn ios_text_only(&self) -> bool {
         self.mode == Mode::Ios && self.ios_view() == IosView::Text
     }

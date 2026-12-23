@@ -504,8 +504,7 @@ impl Windows {
     async fn hold(&mut self, key: &str, down: bool) -> Result<()> {
         if key.is_empty() {
             ensure!(!down, "Missing key, character or button in computer.hold");
-            self.release_buttons().await;
-            return self.release_held_keys().await;
+            return self.release_all().await;
         }
         if let Ok(target) = keys::enigo_modifier(key) {
             self.modifiers
@@ -687,29 +686,27 @@ impl Windows {
 
     pub async fn execute(&mut self, kind: &str, cmd: &Value) -> Result<()> {
         let result = self.action(kind, cmd).await;
-        if result.is_err() {
-            self.release_buttons().await;
-            if let Err(e) = self.release_held_keys().await {
-                eprintln!("[INPUT] Releasing keys: {e:#}");
-            }
+        if result.is_err()
+            && let Err(e) = self.release_all().await
+        {
+            eprintln!("[INPUT] Releasing inputs: {e:#}");
         }
         result
     }
 
-    async fn release_buttons(&mut self) {
+    async fn release_all(&mut self) -> Result<()> {
+        let mut result = Ok(());
         for button in self.buttons.clone() {
-            if let Err(e) = self.button(&button, false).await {
-                eprintln!("[INPUT] Releasing {button}: {e:#}");
-            }
+            result = result.and(self.button(&button, false).await);
         }
         // A stale entry would retry a phantom button release on every future cleanup.
         self.buttons.clear();
+        result.and(self.release_held_keys().await)
     }
 
     pub async fn reset(&mut self) {
-        self.release_buttons().await;
-        if let Err(e) = self.release_held_keys().await {
-            eprintln!("[INPUT] Releasing keys: {e:#}");
+        if let Err(e) = self.release_all().await {
+            eprintln!("[INPUT] Releasing inputs: {e:#}");
         }
         if let Some(enigo) = self.enigo.take() {
             let _ = tokio::task::spawn_blocking(move || drop(enigo)).await;
@@ -833,6 +830,15 @@ fn process_name(pid: u32) -> Option<String> {
             .to_string_lossy()
             .into_owned(),
     )
+}
+
+#[cfg(test)]
+pub(super) fn recording_input() -> Windows {
+    let mut win = Windows::new(Monitor::default_for(super::capture::Compositor::Windows));
+    win.key_events = Some(vec![]);
+    win.scroll_events = Some(vec![]);
+    win.text_events = Some(vec![]);
+    win
 }
 
 #[cfg(test)]
@@ -1040,14 +1046,6 @@ mod tests {
         Ok(())
     }
 
-    fn recording_input() -> Windows {
-        let mut win = Windows::new(Monitor::default_for(Compositor::Windows));
-        win.key_events = Some(vec![]);
-        win.scroll_events = Some(vec![]);
-        win.text_events = Some(vec![]);
-        win
-    }
-
     #[tokio::test]
     async fn holds_characters_once_and_releases_individual_keys() -> Result<()> {
         use Direction::{Press, Release};
@@ -1117,6 +1115,17 @@ mod tests {
             assert!(win.execute("computer.hold", &invalid).await.is_err());
             assert!(win.held_keys.is_empty());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_reports_a_failed_mouse_up_even_without_held_keys() -> Result<()> {
+        let mut win = recording_input();
+        win.execute("computer.hold", &json!({"button": "left"}))
+            .await?;
+        win.fail_input = true;
+        assert!(win.execute("computer.release", &Value::Null).await.is_err());
+        assert!(win.buttons.is_empty());
         Ok(())
     }
 

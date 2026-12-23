@@ -38,6 +38,7 @@ pub mod single_instance;
 mod task_memory;
 pub mod tray;
 pub mod update;
+mod usage;
 pub mod wake;
 #[cfg(target_os = "linux")]
 mod x11_overlay;
