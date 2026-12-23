@@ -130,7 +130,7 @@ pub struct UsbWdaGuard {
 }
 
 impl UsbWdaGuard {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", all(unix, test)))]
     fn new(children: Vec<Child>) -> Self {
         Self {
             children: Mutex::new(children),
@@ -165,6 +165,7 @@ impl Drop for UsbWdaGuard {
 }
 
 /// Select the installed WebDriverAgent runner bundle ID from `ios apps --list` output.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn select_wda_bundle_id(apps_output: &str, configured: Option<&str>) -> Result<String> {
     let installed: Vec<&str> = apps_output
         .lines()
@@ -230,6 +231,7 @@ fn usb_pair_record_dir() -> Result<std::path::PathBuf> {
     Ok(dir)
 }
 
+#[cfg(target_os = "linux")]
 async fn wda_ready(http: &Client, wda_url: &str, timeout: Duration) -> bool {
     let Ok(resp) = http
         .get(format!("{wda_url}/status"))
