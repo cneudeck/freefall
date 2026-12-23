@@ -4,7 +4,7 @@ Unofficial Linux and Android client for Skydive.
 
 ## Repository structure
 
-- `src/main.rs` and `src/options.rs` define the CLI. `src/protocol.rs` owns Codex authentication, signaling, wire messages and traces. `src/session.rs` handles both peers and dispatches commands.
+- `src/main.rs` and `src/options.rs` define the CLI. `src/protocol.rs` owns Codex authentication, signaling, wire messages and traces. `src/session.rs` handles both peers and dispatches commands. `src/usage.rs` fetches and parses the Skydive allowance for the control bar.
 - `src/native.rs` manages the local WebRTC process. `src/browser.rs` serves the embedded `src/ui.html` controls and the Chrome peer over loopback.
 - `src/bin/freefall-rtc/` implements H.264, Opus and the negotiated channel. `src/bin/freefall-wayland.rs` provides persistent input devices scoped to the selected compositor.
 - `src/backend/` owns capture and input. `src/renderer.rs` keeps Cairo and Pango on a rendering thread. `src/ink.rs` draws on the sandbox or the transparent Wayland layer in `src/overlay.rs`.
