@@ -9,6 +9,7 @@ All notable changes to Freefall are documented in this file.
 
 ### Changed
 - The collapsed control bar keeps its width while you type. It still widens for confirmations, planner questions and sign-in.
+- The control bar uses the Inter font and play and stop icons. The expanded panel labels **Connect** and **Stop**, shows the session status beside the logo and adds icons to the Context, Planner, Log and Settings tabs.
 
 ### Fixed
 - On Wayland, the control bar no longer opens cropped or expands to a blank panel when the compositor drops a resize.

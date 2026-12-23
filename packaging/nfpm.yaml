@@ -51,6 +51,10 @@ contents:
     dst: "/usr/share/licenses/freefall/LICENSE"
     file_info:
       mode: 0644
+  - src: "src/brand/inter/Inter-LICENSE.txt"
+    dst: "/usr/share/licenses/freefall/Inter-LICENSE.txt"
+    file_info:
+      mode: 0644
 
 overrides:
   deb:
