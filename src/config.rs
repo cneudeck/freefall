@@ -21,6 +21,8 @@ pub const CONFIG_TOML_NAME: &str = "config.toml";
 pub const LEGACY_JSON_NAME: &str = "session.json";
 pub const REASONING_EFFORTS: &[&str] = &["none", "xlow", "low", "medium", "high", "xhigh"];
 pub const DEFAULT_REASONING_EFFORT: &str = "low";
+/// The quiet period used when the opt-in Windows input pause is switched on.
+pub const SUGGESTED_INPUT_GRACE_MS: u64 = 1500;
 pub const DEFAULT_FPS: f64 = 10.0;
 pub const DEFAULT_MIC: bool = true;
 pub const DEFAULT_AUTO_UPDATE: bool = true;
@@ -235,6 +237,8 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_memory: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_input_grace_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hyprland_bindings: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub portal_input: Option<PortalInputMode>,
@@ -277,6 +281,10 @@ pub struct ConfigFile {
 }
 
 impl ConfigFile {
+    pub(crate) fn input_grace(&self) -> Duration {
+        Duration::from_millis(self.windows_input_grace_ms.unwrap_or_default())
+    }
+
     pub fn resolved_wake_config(&self) -> WakeConfig {
         self.wake_word
             .clone()
@@ -294,6 +302,12 @@ impl ConfigFile {
             ensure!(
                 REASONING_EFFORTS.contains(&effort.as_str()),
                 "Use reasoning_effort of none, xlow, low, medium, high, or xhigh"
+            );
+        }
+        if let Some(ms) = self.windows_input_grace_ms {
+            ensure!(
+                ms <= 10000,
+                "Use windows_input_grace_ms between 0 and 10000"
             );
         }
         if let Some(fps) = self.fps {
@@ -639,6 +653,7 @@ mod tests {
             overlay: Some(false),
             typewriter: Some(true),
             task_memory: Some(true),
+            windows_input_grace_ms: Some(2500),
             hyprland_bindings: Some(false),
             portal_input: Some(PortalInputMode::Dbus),
             monitors: Some(Monitors::All),

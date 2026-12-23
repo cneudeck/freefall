@@ -814,6 +814,7 @@ pub struct SettingsEditor {
     pub overlay: bool,
     pub typewriter: Option<bool>,
     pub task_memory: bool,
+    pub windows_input_grace_ms: u64,
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
     pub ios_view: IosView,
@@ -883,6 +884,7 @@ impl SettingsEditor {
             overlay: cfg.overlay.unwrap_or(true),
             typewriter: cfg.typewriter,
             task_memory: cfg.task_memory.unwrap_or(false),
+            windows_input_grace_ms: cfg.windows_input_grace_ms.unwrap_or_default(),
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
             ios_view: cfg.ios_view.unwrap_or_default(),
@@ -998,6 +1000,11 @@ impl SettingsEditor {
             overlay: merge_setting(base.overlay, self.overlay, true),
             typewriter: self.typewriter,
             task_memory: merge_setting(base.task_memory, self.task_memory, false),
+            windows_input_grace_ms: merge_setting(
+                base.windows_input_grace_ms,
+                self.windows_input_grace_ms,
+                0,
+            ),
             monitors: merge_setting(
                 base.monitors.clone(),
                 self.monitors.clone(),
@@ -1452,6 +1459,7 @@ pub struct BarState {
     outputs: Vec<crate::backend::x11::Output>,
     pub windows_monitors: Vec<WindowsMonitorInfo>,
     action_control: ActionControl,
+    local_input: bool,
     pub status_line: String,
     pub status_tone: Tone,
     pub pane: Option<BarPane>,
@@ -1524,6 +1532,7 @@ impl BarState {
             outputs: Vec::new(),
             windows_monitors: Vec::new(),
             action_control: ActionControl::Running,
+            local_input: false,
             status_line,
             status_tone: Tone::Info,
             pane: None,
@@ -2038,6 +2047,7 @@ impl BarState {
         self.live_planner = None;
         self.planner_status = None;
         self.action_control = ActionControl::Running;
+        self.local_input = false;
         self.applied_session_context = None;
         if was_active && self.clear_context_on_disconnect && !self.session_context.is_empty() {
             self.session_context.clear();
@@ -2420,6 +2430,9 @@ impl BarState {
                     (ActionControl::Resuming, false) => ActionControl::Running,
                     (current, _) => current,
                 };
+            }
+            SessionEvent::LocalInput(active) => {
+                self.local_input = active && self.connection == ConnectionState::Connected;
             }
             SessionEvent::Cleared => {
                 self.push_log(LogKind::Status, "Overlay cleared");
@@ -4834,7 +4847,13 @@ impl BarApp {
                     }
                 }
                 ui.spacing_mut().item_spacing.x = 2.0;
-                self.prompt_field(ui, "Ask Skydive…", false);
+                // Reuse the hint so a nudge of the mouse never resizes the bar.
+                let hint = if self.state.local_input {
+                    "Paused for you…"
+                } else {
+                    "Ask Skydive…"
+                };
+                self.prompt_field(ui, hint, false);
             });
         });
         if self.state.pending_confirm.is_some() {
@@ -5375,7 +5394,11 @@ impl BarApp {
             ui.painter().circle_filled(dot.center(), 3.0, color);
             let mut drag_left = ui
                 .label(RichText::new(status).size(12.0).color(color))
-                .on_hover_text(self.mode_badge())
+                .on_hover_text(if self.state.local_input {
+                    "Desktop actions resume after you stop using the mouse and keyboard"
+                } else {
+                    self.mode_badge()
+                })
                 .rect
                 .right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
@@ -6444,6 +6467,41 @@ impl BarApp {
                 *save_immediate = true;
             }
         });
+
+        if is_windows_mode {
+            ui.horizontal_wrapped(|ui| {
+                row_label(ui, p, "Local input");
+                let mut on = s.windows_input_grace_ms > 0;
+                if toggle_chip(ui, p, &mut on, "Pause while I use the computer", true, false)
+                    .on_hover_text(
+                        "Moving the mouse or typing releases held inputs and skips waiting \
+                         actions. Screen and audio sharing continue. Applies on the next connection.",
+                    )
+                    .clicked()
+                {
+                    s.windows_input_grace_ms = if on {
+                        crate::config::SUGGESTED_INPUT_GRACE_MS
+                    } else {
+                        0
+                    };
+                    *save_immediate = true;
+                }
+                if on {
+                    let response = ui
+                        .add(
+                            egui::Slider::new(&mut s.windows_input_grace_ms, 250..=10000)
+                                .step_by(250.0)
+                                .suffix(" ms"),
+                        )
+                        .on_hover_text("How long you must be idle before new actions run");
+                    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                        *save_immediate = true;
+                    } else if response.changed() {
+                        *mark_debounced = true;
+                    }
+                }
+            });
+        }
 
         // Defaults row
         ui.horizontal_wrapped(|ui| {
@@ -7753,6 +7811,9 @@ impl BarApp {
     fn header_status(&self) -> (&'static str, Color32) {
         let p = &self.palette;
         match self.state.connection {
+            ConnectionState::Connected if self.state.local_input => {
+                ("Paused while you work", p.amber)
+            }
             ConnectionState::Connected if self.state.mic_wave_active() => ("Listening", p.ok),
             ConnectionState::Connected => ("Connected", p.ok),
             ConnectionState::Connecting => ("Connecting", p.amber),
@@ -9935,6 +9996,55 @@ mod tests {
         );
         assert_eq!(with_auto.connection, ConnectionState::Connecting);
         assert_eq!(with_auto.initial_action(), None);
+    }
+
+    #[test]
+    fn windows_input_pause_is_opt_in_and_round_trips() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--mode", "windows"]);
+        assert!(opts.loaded_config.input_grace().is_zero());
+        let mut s = SettingsEditor::from_options(&opts);
+        assert_eq!(s.to_config_file()?.windows_input_grace_ms, None);
+        for ms in [250, crate::config::SUGGESTED_INPUT_GRACE_MS, 10000] {
+            s.windows_input_grace_ms = ms;
+            let saved = s.to_config_file()?;
+            let parsed: ConfigFile = toml::from_str(&toml::to_string(&saved)?)?;
+            assert_eq!(parsed.input_grace(), Duration::from_millis(ms));
+        }
+        s.windows_input_grace_ms = 10001;
+        assert!(s.to_config_file().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_input_shows_in_both_layouts_without_resizing_the_bar() {
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["freefall", "--bar", "--mode", "windows"]);
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        app.state.connection = ConnectionState::Connected;
+        app.state.live_mic = Some(true);
+        let text = |app: &mut BarApp| {
+            let now = Instant::now();
+            run_bar_frame(&ctx, app, now, 0.0, vec![])
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        let width = app.target_bar_width();
+        app.state.apply_event(SessionEvent::LocalInput(true));
+        assert!(text(&mut app).contains("Paused for you…"));
+        assert_eq!(app.target_bar_width(), width);
+        app.state.expanded = true;
+        assert!(text(&mut app).contains("Paused while you work"));
+        app.state.apply_event(SessionEvent::LocalInput(false));
+        assert!(text(&mut app).contains("Listening"));
+        app.state.apply_event(SessionEvent::LocalInput(true));
+        app.state.on_session_disconnected(true);
+        assert!(!app.state.local_input);
     }
 
     #[test]

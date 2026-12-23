@@ -6,6 +6,7 @@ All notable changes to Freefall are documented in this file.
 
 ### Added
 - Android: **Settings → Custom instructions** saves standing instructions, such as app workflows, preferences or a reply language, and sends them to Skydive with every screen-sharing, virtual display and voice assistant session.
+- Windows: **Settings → General → Local input** (`windows_input_grace_ms`, off by default) pauses desktop actions while you use the mouse or keyboard. Freefall releases held inputs, skips waiting actions and shows the pause in the bar.
 
 ### Changed
 - The collapsed control bar keeps its width while you type. It still widens for confirmations, planner questions and sign-in.

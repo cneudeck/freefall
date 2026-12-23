@@ -2199,6 +2199,7 @@ argv = ["uname", "-sm"]
             monitors: Some(Monitors::Focused),
             typewriter: Some(true),
             task_memory: Some(true),
+            windows_input_grace_ms: Some(2500),
             hyprland_bindings: Some(true),
             portal_input: Some(PortalInputMode::Dbus),
             auto_connect: Some(false),

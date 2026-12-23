@@ -13,7 +13,11 @@ use enigo::{Axis, Direction, Enigo, Key as EnigoKey, Keyboard, Mouse, Settings};
 use serde_json::Value;
 use tokio::time::{sleep, timeout};
 
-use super::{capture::Monitor, keys};
+use super::{
+    capture::Monitor,
+    keys,
+    takeover::{LocalInput, Permit},
+};
 use crate::cursor::Cursor;
 
 /// Windows virtual-desktop bounds in physical pixels (`SM_*VIRTUALSCREEN`).
@@ -59,13 +63,14 @@ pub(crate) fn virtual_desktop_absolute(
 
 pub struct Windows {
     monitor: Monitor,
+    permit: Permit,
     cursor: Cursor,
     enigo: Option<Arc<Mutex<Enigo>>>,
     pub(super) speed: ActionSpeed,
     buttons: BTreeSet<String>,
     held_keys: Vec<EnigoKey>,
     #[cfg(test)]
-    key_events: Option<Vec<(EnigoKey, Direction)>>,
+    pub(super) key_events: Option<Vec<(EnigoKey, Direction)>>,
     #[cfg(test)]
     scroll_events: Option<Vec<(i32, i32)>>,
     #[cfg(test)]
@@ -109,6 +114,12 @@ fn waypoint(start: Cursor, end: Cursor, step: u32, steps: u32) -> Cursor {
     }
 }
 
+/// A refused press never reached Windows. Releasing it anyway could end a drag
+/// or chord that the person at the computer is holding.
+fn refused(result: &Result<()>) -> bool {
+    result.as_ref().is_err_and(|e| e.is::<LocalInput>())
+}
+
 enum HeldInput<'a> {
     Key(EnigoKey),
     Button(&'a str),
@@ -117,6 +128,7 @@ enum HeldInput<'a> {
 impl Windows {
     pub fn new(monitor: Monitor) -> Self {
         Self {
+            permit: Permit::default(),
             cursor: Cursor::center(monitor.screen),
             monitor,
             enigo: None,
@@ -138,10 +150,16 @@ impl Windows {
         }
     }
 
-    async fn with_enigo<F>(&mut self, op: F) -> Result<()>
+    async fn with_enigo<F>(&mut self, release: bool, op: F) -> Result<()>
     where
         F: FnOnce(&mut Enigo) -> Result<()> + Send + 'static,
     {
+        let permit = if release {
+            Permit::default()
+        } else {
+            self.permit.clone()
+        };
+        permit.check()?;
         #[cfg(test)]
         {
             ensure!(!self.fail_input, "Injected Windows input failure");
@@ -171,6 +189,7 @@ impl Windows {
                 let mut guard = enigo
                     .lock()
                     .map_err(|_| anyhow!("Windows input lock poisoned"))?;
+                permit.check()?;
                 op(&mut guard)
             }),
         )
@@ -179,6 +198,7 @@ impl Windows {
     }
 
     async fn move_to(&mut self, cursor: Cursor) -> Result<()> {
+        self.permit.check()?;
         // The native SendInput path bypasses with_enigo, including its test double.
         #[cfg(test)]
         if self.key_events.is_some() {
@@ -190,16 +210,20 @@ impl Windows {
         let (sx, sy) = self.monitor.position(cursor);
         #[cfg(windows)]
         {
+            let permit = self.permit.clone();
             timeout(
                 Duration::from_secs(3),
-                tokio::task::spawn_blocking(move || send_virtual_desktop_move(sx, sy)),
+                tokio::task::spawn_blocking(move || {
+                    permit.check()?;
+                    send_virtual_desktop_move(sx, sy)
+                }),
             )
             .await
             .context("Windows pointer move timed out")???;
         }
         #[cfg(not(windows))]
         {
-            self.with_enigo(move |enigo| {
+            self.with_enigo(false, move |enigo| {
                 enigo
                     .move_mouse(sx, sy, Coordinate::Abs)
                     .map_err(|e| anyhow!("Windows pointer move failed: {e}"))
@@ -212,24 +236,23 @@ impl Windows {
 
     async fn button(&mut self, button: &str, down: bool) -> Result<()> {
         let enigo_button = keys::enigo_button(button)?;
-        if down {
-            self.buttons.insert(button.to_owned());
-        }
+        let newly_held = down && self.buttons.insert(button.to_owned());
         let dir = if down {
             Direction::Press
         } else {
             Direction::Release
         };
-        self.with_enigo(move |enigo| {
-            enigo
-                .button(enigo_button, dir)
-                .map_err(|e| anyhow!("Windows mouse button failed: {e}"))
-        })
-        .await?;
-        if !down {
+        let result = self
+            .with_enigo(!down, move |enigo| {
+                enigo
+                    .button(enigo_button, dir)
+                    .map_err(|e| anyhow!("Windows mouse button failed: {e}"))
+            })
+            .await;
+        if (newly_held && refused(&result)) || (!down && result.is_ok()) {
             self.buttons.remove(button);
         }
-        Ok(())
+        result
     }
 
     async fn release_pending_keys(&mut self) -> Result<()> {
@@ -242,7 +265,7 @@ impl Windows {
                 }
             }
             if self.enigo.is_some() {
-                self.with_enigo(move |enigo| {
+                self.with_enigo(true, move |enigo| {
                     let mut result = Ok(());
                     for key in keys {
                         let release = enigo
@@ -274,15 +297,20 @@ impl Windows {
                 events.push((key, Direction::Press));
             }
         }
-        self.with_enigo(move |enigo| {
-            for key in mods {
-                enigo
-                    .key(key, Direction::Press)
-                    .map_err(|e| anyhow!("Windows modifier press failed: {e}"))?;
-            }
-            Ok(())
-        })
-        .await
+        let result = self
+            .with_enigo(false, move |enigo| {
+                for key in mods {
+                    enigo
+                        .key(key, Direction::Press)
+                        .map_err(|e| anyhow!("Windows modifier press failed: {e}"))?;
+                }
+                Ok(())
+            })
+            .await;
+        if refused(&result) {
+            self.pending_keys.clear();
+        }
+        result
     }
 
     async fn press(&mut self, key: &str, mods: &[String]) -> Result<()> {
@@ -320,32 +348,35 @@ impl Windows {
                 events.push((m, Direction::Release));
             }
         }
-        self.with_enigo(move |enigo| {
-            for &m in &enigo_mods {
-                enigo
-                    .key(m, Direction::Press)
-                    .map_err(|e| anyhow!("Windows modifier press failed: {e}"))?;
-            }
-            let click_result = enigo
-                .key(target, Direction::Click)
-                .map_err(|e| anyhow!("Windows key press failed: {e}"));
-            let mut release_err = None;
-            for &m in enigo_mods.iter().rev() {
-                if let Err(e) = enigo.key(m, Direction::Release)
-                    && release_err.is_none()
-                {
-                    release_err = Some(anyhow!("Windows modifier release failed: {e}"));
+        let result = self
+            .with_enigo(false, move |enigo| {
+                for &m in &enigo_mods {
+                    enigo
+                        .key(m, Direction::Press)
+                        .map_err(|e| anyhow!("Windows modifier press failed: {e}"))?;
                 }
-            }
-            click_result?;
-            if let Some(err) = release_err {
-                return Err(err);
-            }
-            Ok(())
-        })
-        .await?;
-        self.pending_keys.clear();
-        Ok(())
+                let click_result = enigo
+                    .key(target, Direction::Click)
+                    .map_err(|e| anyhow!("Windows key press failed: {e}"));
+                let mut release_err = None;
+                for &m in enigo_mods.iter().rev() {
+                    if let Err(e) = enigo.key(m, Direction::Release)
+                        && release_err.is_none()
+                    {
+                        release_err = Some(anyhow!("Windows modifier release failed: {e}"));
+                    }
+                }
+                click_result?;
+                if let Some(err) = release_err {
+                    return Err(err);
+                }
+                Ok(())
+            })
+            .await;
+        if result.is_ok() || refused(&result) {
+            self.pending_keys.clear();
+        }
+        result
     }
 
     async fn type_part(&mut self, text: &str) -> Result<()> {
@@ -354,7 +385,7 @@ impl Windows {
         if let Some(events) = &mut self.text_events {
             events.push(owned.clone());
         }
-        self.with_enigo(move |enigo| {
+        self.with_enigo(false, move |enigo| {
             enigo
                 .text(&owned)
                 .map_err(|e| anyhow!("Windows text input failed: {e}"))
@@ -367,8 +398,13 @@ impl Windows {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         for chunk in text.split_inclusive(['\n', '\t']) {
             let part = chunk.trim_end_matches(['\n', '\t']);
-            if !part.is_empty() {
-                self.type_part(part).await?;
+            // Enigo submits a string in one SendInput call. Give local input
+            // a chance to interrupt a long line between bounded writes.
+            let mut rest = part;
+            while !rest.is_empty() {
+                let end = rest.char_indices().nth(32).map_or(rest.len(), |(i, _)| i);
+                self.type_part(&rest[..end]).await?;
+                rest = &rest[end..];
             }
             if chunk.ends_with('\n') {
                 self.press("enter", &[]).await?;
@@ -489,16 +525,17 @@ impl Windows {
         if let Some(events) = &mut self.key_events {
             events.push((key, dir));
         }
-        self.with_enigo(move |enigo| {
-            enigo
-                .key(key, dir)
-                .map_err(|e| anyhow!("Windows key event failed: {e}"))
-        })
-        .await?;
-        if !down {
+        let result = self
+            .with_enigo(!down, move |enigo| {
+                enigo
+                    .key(key, dir)
+                    .map_err(|e| anyhow!("Windows key event failed: {e}"))
+            })
+            .await;
+        if refused(&result) || (!down && result.is_ok()) {
             self.held_keys.retain(|&held| held != key);
         }
-        Ok(())
+        result
     }
 
     async fn hold(&mut self, key: &str, down: bool) -> Result<()> {
@@ -619,7 +656,7 @@ impl Windows {
                 }
                 self.start_pointer_modifiers().await?;
                 let scroll_result = self
-                    .with_enigo(move |enigo| {
+                    .with_enigo(false, move |enigo| {
                         if dy != 0 {
                             enigo
                                 .scroll(-dy, Axis::Vertical)
@@ -685,7 +722,25 @@ impl Windows {
     }
 
     pub async fn execute(&mut self, kind: &str, cmd: &Value) -> Result<()> {
-        let result = self.action(kind, cmd).await;
+        self.execute_with_permit(kind, cmd, Permit::default()).await
+    }
+
+    pub(super) async fn execute_with_permit(
+        &mut self,
+        kind: &str,
+        cmd: &Value,
+        permit: Permit,
+    ) -> Result<()> {
+        self.permit = if kind == "computer.release" {
+            Permit::default()
+        } else {
+            permit
+        };
+        let result = match self.permit.check() {
+            Ok(()) => self.action(kind, cmd).await,
+            Err(err) => Err(err),
+        };
+        self.permit = Permit::default();
         if result.is_err()
             && let Err(e) = self.release_all().await
         {
@@ -1043,6 +1098,79 @@ mod tests {
             assert!(start.elapsed() > previous);
             previous = start.elapsed();
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn long_text_checks_input_priority_between_unicode_chunks() -> Result<()> {
+        let mut win = recording_input();
+        let text = "你好🐧".repeat(30);
+        win.type_text(&text).await?;
+        let parts = win.text_events.unwrap();
+        assert_eq!(parts.concat(), text);
+        assert!(parts.iter().all(|s| s.chars().count() <= 32));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_input_interrupts_drag_releases_holds_and_prevents_replay() -> Result<()> {
+        use crate::backend::takeover::Takeover;
+        use std::time::Instant;
+        let guard = Arc::new(Takeover::default());
+        let mut win = recording_input();
+        let start = Instant::now();
+        let ticket = Permit::new(Some(&guard), start);
+        win.execute_with_permit("computer.hold", &json!({"key":"ctrl"}), ticket.clone())
+            .await?;
+        let gesture = json!({"x":10,"y":20});
+        let interrupt = async {
+            sleep(Duration::from_millis(35)).await;
+            guard.activity(start, Duration::from_secs(1), 0, 0);
+        };
+        let (drag, _) = tokio::join!(
+            win.execute_with_permit("computer.drag", &gesture, ticket.clone()),
+            interrupt
+        );
+        assert!(drag.unwrap_err().to_string().contains("Local input"));
+        assert_ne!(win.cursor, Cursor { x: 10, y: 20 });
+        assert!(win.buttons.is_empty() && win.modifiers.is_empty() && win.held_keys.is_empty());
+        assert!(
+            win.execute_with_permit("computer.text", &json!({"text":"old"}), ticket.clone())
+                .await
+                .is_err()
+        );
+        assert!(win.text_events.as_ref().unwrap().is_empty());
+        win.execute_with_permit("computer.release", &Value::Null, ticket)
+            .await?;
+        let next = Permit::new(Some(&guard), start + Duration::from_secs(1));
+        win.execute_with_permit("computer.text", &json!({"text":"new"}), next)
+            .await?;
+        assert_eq!(win.text_events.unwrap(), ["new"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_presses_leave_nothing_to_release() -> Result<()> {
+        use crate::backend::takeover::Takeover;
+        use std::time::Instant;
+        let guard = Arc::new(Takeover::default());
+        let mut win = recording_input();
+        let now = Instant::now();
+        win.permit = Permit::new(Some(&guard), now);
+        win.button("right", true).await?;
+        win.key_edge(EnigoKey::Alt, true).await?;
+        guard.activity(now, Duration::from_secs(1), 1, 0);
+        assert!(win.button("left", true).await.is_err());
+        assert!(win.button("right", true).await.is_err());
+        assert!(win.key_edge(EnigoKey::Control, true).await.is_err());
+        assert!(win.press("c", &["ctrl".into()]).await.is_err());
+        assert!(win.pending_keys.is_empty());
+        assert!(win.buttons.iter().eq(["right"]));
+        assert_eq!(win.held_keys, [EnigoKey::Alt]);
+        win.held_keys.clear();
+        win.modifiers = vec!["ctrl".into()];
+        assert!(win.start_pointer_modifiers().await.is_err());
+        assert!(win.pending_keys.is_empty());
         Ok(())
     }
 

@@ -7,6 +7,7 @@ mod keys;
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) mod portal;
+pub(crate) mod takeover;
 #[cfg(any(windows, test))]
 pub(crate) mod win_capture;
 mod windows;
@@ -361,9 +362,19 @@ impl Backend {
     }
 
     pub(crate) async fn execute_command(&mut self, cmd: &Value) -> Result<bool> {
+        self.execute_with_permit(cmd, takeover::Permit::default())
+            .await
+    }
+
+    pub(crate) async fn execute_with_permit(
+        &mut self,
+        cmd: &Value,
+        permit: takeover::Permit,
+    ) -> Result<bool> {
         self.check_input()?;
         let kind = cmd["type"].as_str().context("Missing command type")?;
         if let Some(name) = self.action_request(cmd) {
+            permit.check()?;
             let renderer = self
                 .renderer
                 .as_ref()
@@ -435,7 +446,7 @@ impl Backend {
                     .step
             }
             Input::Linux(linux) => linux.execute(kind, cmd).await?,
-            Input::Windows(windows) => windows.execute(kind, cmd).await?,
+            Input::Windows(windows) => windows.execute_with_permit(kind, cmd, permit).await?,
             Input::Android(android) => android.execute(kind, cmd).await?,
             Input::Ios(ios) => ios.execute(kind, cmd).await?,
         }
