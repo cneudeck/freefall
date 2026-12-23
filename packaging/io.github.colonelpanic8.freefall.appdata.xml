@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.18.1" date="2026-12-23">
+      <description>
+        <p>Improves LG TV sessions in the Android app: clearer status when typing, a visible preview after sending, and reliable detection of a TV that is off.</p>
+      </description>
+    </release>
     <release version="0.18.0" date="2026-12-23">
       <description>
         <p>Controls an LG webOS TV from the Android app, adds a continuous planner mode, and gives Skydive accurate instructions for Windows, Linux, iPhone, Android and TV sessions.</p>

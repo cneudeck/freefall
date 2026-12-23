@@ -2,7 +2,7 @@
 
 All notable changes to Freefall are documented in this file.
 
-## [Unreleased]
+## [0.18.1]
 
 ### Fixed
 - Android: typed sessions with **Live microphone** off show what Freefall is doing instead of "Microphone unavailable".
