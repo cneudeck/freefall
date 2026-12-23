@@ -28,6 +28,7 @@ pub mod options;
 mod overlay;
 #[cfg(target_os = "linux")]
 pub use overlay::WaylandOutputs;
+mod platform;
 mod process;
 pub mod protocol;
 mod readback;

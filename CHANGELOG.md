@@ -2,6 +2,15 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Windows sessions use Skydive's Windows keyboard profile, including the Windows key and F1 to F12, instead of the macOS one.
+- Linux, iPhone and Android sessions tell Skydive that its built-in macOS instructions do not apply and describe how to open apps, go back and type on that device.
+
+### Fixed
+- `--mode android` supports the Home key.
+
 ## [0.16.0]
 
 ### Added
