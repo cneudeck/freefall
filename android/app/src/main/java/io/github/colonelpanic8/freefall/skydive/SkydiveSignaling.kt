@@ -41,6 +41,7 @@ class SkydiveSignaling(
     private val ttsReplies: Boolean = false,
     private val notificationsSummary: () -> String? = { null },
     private val customInstructions: String = "",
+    private val television: Boolean = false,
     private val endpointUrl: String = "https://chatgpt.com/realtime/sd",
 ) : SkydiveSignaler {
     enum class Replies(
@@ -157,6 +158,7 @@ class SkydiveSignaling(
                         ttsReplies = ttsReplies,
                         notificationsSummary = notificationsSummary(),
                         customInstructions = customInstructions,
+                        television = television,
                     ),
                 )
                 if (goal.isNotBlank()) {

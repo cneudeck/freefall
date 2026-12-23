@@ -43,5 +43,18 @@ internal class ScreenFrame(
             }
             return ScreenFrame(resized, w, h)
         }
+
+        /** Uses one size for the whole session, whatever the source sends. Takes ownership of [source]. */
+        fun fixed(
+            source: Bitmap,
+            width: Int,
+            height: Int,
+            screenWidth: Int,
+            screenHeight: Int,
+        ): ScreenFrame {
+            val resized = source.scale(width, height)
+            if (resized !== source) source.recycle()
+            return ScreenFrame(resized, screenWidth, screenHeight)
+        }
     }
 }

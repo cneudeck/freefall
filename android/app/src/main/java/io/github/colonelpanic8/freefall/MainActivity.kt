@@ -28,6 +28,7 @@ import io.github.colonelpanic8.freefall.ui.DictateSpeech
 import io.github.colonelpanic8.freefall.ui.DictationResult
 import io.github.colonelpanic8.freefall.ui.FreefallApp
 import io.github.colonelpanic8.freefall.ui.FreefallTheme
+import io.github.colonelpanic8.freefall.ui.TvActions
 
 class MainActivity : ComponentActivity() {
     private val freefall get() = application as FreefallApplication
@@ -57,6 +58,18 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    private var afterLocalNetwork: (() -> Unit)? = null
+    private val localNetworkPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val action = afterLocalNetwork
+            afterLocalNetwork = null
+            if (granted) {
+                action?.invoke()
+            } else {
+                freefall.controller.tvSetup.fail("Allow Freefall to use nearby devices in Android settings to reach your TV.")
+            }
+        }
+
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
             permissionRevision++
@@ -82,6 +95,16 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
         requestNotificationPermissionIfNeeded()
         val controller = freefall.controller
+        val tvActions =
+            TvActions(
+                select = controller.settings::setTvTarget,
+                find = { withLocalNetwork { controller.tvSetup.find() } },
+                choose = { tv -> withLocalNetwork { controller.tvSetup.choose(tv) } },
+                pairAddress = { address -> withLocalNetwork { controller.tvSetup.pairAddress(address) } },
+                cancel = controller.tvSetup::cancel,
+                forget = controller::forgetTv,
+                setToasts = controller.settings::setTvToasts,
+            )
         setContent {
             val settings by controller.settings.state.collectAsState()
             val session by controller.sessionState.collectAsState()
@@ -89,6 +112,8 @@ class MainActivity : ComponentActivity() {
             val account by controller.account.collectAsState()
             val signInState by controller.signInState.collectAsState()
             val screenControl by controller.screenControl.collectAsState()
+            val tvs by controller.tvStore.tvs.collectAsState()
+            val tvSetup by controller.tvSetup.state.collectAsState()
             // Read permissionRevision to re-evaluate overlay, notification listener, and battery grants after returning from settings.
             val canDrawOverlay = permissionRevision >= 0 && overlayPermissionGranted(this)
             val canReadNotifications = permissionRevision >= 0 && FreefallNotificationListener.isPermissionGranted(this)
@@ -153,7 +178,7 @@ class MainActivity : ComponentActivity() {
                     onAssistantRetriggerInterruptChange = controller.settings::setAssistantRetriggerInterrupt,
                     onVirtualTap = controller::sendVirtualTap,
                     onVirtualSwipe = controller::sendVirtualSwipe,
-                    onVirtualGlobal = controller::sendVirtualGlobal,
+                    onPreviewInput = controller::sendPreviewInput,
                     onFloatingPillChange = controller.settings::setFloatingPill,
                     onRestModeChange = controller.settings::setRestMode,
                     onTapFeedbackChange = controller.settings::setTapFeedback,
@@ -167,6 +192,9 @@ class MainActivity : ComponentActivity() {
                     onInterrupt = controller::interruptCurrentOutput,
                     onEndSession = controller::endSession,
                     onDismissError = controller::clearErrorBanner,
+                    tvs = tvs,
+                    tvSetup = tvSetup,
+                    tvActions = tvActions,
                 )
             }
         }
@@ -224,7 +252,27 @@ class MainActivity : ComponentActivity() {
             awaitingMicPermission = true
             micPermission.launch(Manifest.permission.RECORD_AUDIO)
         } else {
-            controller.startOrFollowUp(text, ::returnToSharedApp)
+            startOrFollowUp(text)
+        }
+    }
+
+    private fun startOrFollowUp(text: String?) {
+        val controller = freefall.controller
+        val start = { controller.startOrFollowUp(text, ::returnToSharedApp) }
+        val startsOnTv = !controller.sessionState.value.active && controller.selectedTv != null
+        if (startsOnTv) withLocalNetwork(start) else start()
+    }
+
+    /** Android 17 blocks same-network devices until the user allows them. */
+    private fun withLocalNetwork(action: () -> Unit) {
+        val allowed =
+            Build.VERSION.SDK_INT < 37 ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+        if (allowed) {
+            action()
+        } else {
+            afterLocalNetwork = action
+            localNetworkPermission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
         }
     }
 
@@ -246,7 +294,7 @@ class MainActivity : ComponentActivity() {
     private fun launchDictation() {
         dictating = true
         try {
-            dictation.launch("What should Freefall do on your phone?")
+            dictation.launch("What should Freefall do?")
         } catch (_: ActivityNotFoundException) {
             dictating = false
             Toast.makeText(this, "No speech recognition app is installed.", Toast.LENGTH_LONG).show()

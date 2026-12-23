@@ -3,12 +3,14 @@ package io.github.colonelpanic8.freefall
 import android.app.Application
 import android.os.Build
 import io.github.colonelpanic8.freefall.auth.ChatGptAccountStore
+import io.github.colonelpanic8.freefall.auth.SecretStore
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.service.FreefallService
 import io.github.colonelpanic8.freefall.service.FreefallServiceHost
 import io.github.colonelpanic8.freefall.service.NotificationSnapshot
 import io.github.colonelpanic8.freefall.skydive.ScreenWebRtcFactory
+import io.github.colonelpanic8.freefall.tv.LgTvStore
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class FreefallApplication :
@@ -19,6 +21,7 @@ class FreefallApplication :
 
     val settings by lazy { FreefallSettings(this) }
     val accountStore by lazy { ChatGptAccountStore(this) }
+    val tvStore by lazy { LgTvStore(SecretStore(this)) }
     val webRtcFactory by lazy { ScreenWebRtcFactory(this) }
 
     val shizukuHost: ShizukuControlHost? by lazy {
@@ -34,6 +37,7 @@ class FreefallApplication :
             app = this,
             settings = settings,
             accountStore = accountStore,
+            tvStore = tvStore,
             shizukuHost = shizukuHost,
             webRtcFactory = webRtcFactory,
             backgroundSince = backgroundSince,
