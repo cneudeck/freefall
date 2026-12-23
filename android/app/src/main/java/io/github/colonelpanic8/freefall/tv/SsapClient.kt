@@ -211,7 +211,8 @@ internal class SsapClient(
         key: String?,
         onPrompt: () -> Unit,
     ): String {
-        if (!socket.send(registration(key))) throw TvConnectionLost("The TV closed the connection.")
+        // If the TV already hung up, reading its messages throws the reason, such as standby.
+        socket.send(registration(key))
         for (message in socket.messages) {
             val reply = parse(message) ?: continue
             when (reply.str("type")) {

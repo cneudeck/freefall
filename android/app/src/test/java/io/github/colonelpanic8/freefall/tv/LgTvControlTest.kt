@@ -56,7 +56,10 @@ class LgTvControlTest {
     @Test
     fun `a TV in standby is reported as off`() {
         tv.standby = true
-        assertThrows(TvOff::class.java) { runBlocking { client.connect() } }
+        // The hang-up can arrive before or after the registration is sent.
+        repeat(30) {
+            assertThrows(TvOff::class.java) { runBlocking { client.connect() } }
+        }
     }
 
     @Test
