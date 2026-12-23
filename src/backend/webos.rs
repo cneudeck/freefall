@@ -304,8 +304,8 @@ fn legacy_keys_path(config_dir: &Path) -> PathBuf {
     config_dir.join("freefall").join(LEGACY_KEYS_FILE_NAME)
 }
 
-/// Load paired TVs from the default per-user state directory, migrating legacy
-/// `~/.config/freefall/webos-keys.json` entries on first read if present.
+/// Load paired TVs from the default per-user state directory, moving any
+/// `~/.config/freefall/webos-keys.json` entries into it and removing that file.
 pub fn load_paired_tvs() -> Vec<PairedTv> {
     load_paired_tvs_in(
         default_state_dir().as_deref(),
@@ -323,8 +323,7 @@ pub fn load_paired_tvs_in(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
 
-    let mut migrated = false;
-    if let Some(cfg_dir) = legacy_config_dir {
+    if let (Some(dir), Some(cfg_dir)) = (state_dir, legacy_config_dir) {
         let legacy = legacy_keys_path(cfg_dir);
         if let Ok(data) = std::fs::read_to_string(&legacy)
             && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&data)
@@ -349,17 +348,15 @@ pub fn load_paired_tvs_in(
                         client_key: key,
                         cert_sha256: None,
                     });
-                    migrated = true;
                 }
             }
+            // A leftover file would bring forgotten TVs back on the next load.
+            if let Err(e) = write_paired_tv_store(dir, &store)
+                .and_then(|()| std::fs::remove_file(&legacy).map_err(Into::into))
+            {
+                eprintln!("[WEBOS] Warning: could not migrate legacy webOS keys: {e:#}");
+            }
         }
-    }
-
-    if migrated
-        && let Some(dir) = state_dir
-        && let Err(e) = write_paired_tv_store(dir, &store)
-    {
-        eprintln!("[WEBOS] Warning: could not migrate legacy webOS keys: {e:#}");
     }
 
     store.tvs
@@ -2047,7 +2044,7 @@ mod tests {
         assert!(paired_tvs_path(&state_dir).exists());
 
         assert!(forget_paired_tv_in(&state_dir, &loaded[0].id)?);
-        let after = load_paired_tvs_in(Some(&state_dir), None);
+        let after = load_paired_tvs_in(Some(&state_dir), Some(&cfg_dir));
         assert!(after.is_empty());
         Ok(())
     }
