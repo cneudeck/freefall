@@ -721,7 +721,7 @@ class FreefallController(
 
     private fun microphoneProblem(attempt: SessionAttempt): String? =
         when {
-            !attempt.profile.forceLiveMic && !settings.current.liveMic -> "The microphone is off in Freefall."
+            !attempt.profile.forceLiveMic && !settings.current.liveMic -> MICROPHONE_OFF
             !hasMicPermission() -> "Allow Freefall to use the microphone."
             !FreefallService.coversMicrophone(attempt.id) -> "Android did not allow background microphone access."
             else -> null
@@ -851,7 +851,9 @@ class FreefallController(
                 if (owns(attempt)) mutableSession.value = mutableSession.value.copy(micMuted = muted)
             },
             onMicrophoneIssue = { issue ->
-                if (owns(attempt)) mutableSession.value = mutableSession.value.copy(micIssue = issue)
+                // Typing with the microphone turned off is a choice, not a fault.
+                val fault = issue.takeUnless { it == MICROPHONE_OFF }
+                if (owns(attempt)) mutableSession.value = mutableSession.value.copy(micIssue = fault)
             },
             onSpeakingChanged = { speaking ->
                 if (owns(attempt)) mutableSession.value = mutableSession.value.copy(speaking = speaking)
@@ -936,6 +938,7 @@ class FreefallController(
     private companion object {
         const val TAG = "FreefallController"
         const val PREVIEW_PIXELS_PER_TICK = 60
+        const val MICROPHONE_OFF = "The microphone is off in Freefall."
         const val LOCKED_SETUP = "Unlock your phone and enable Allow use while locked in Freefall’s Voice assistant settings."
     }
 }

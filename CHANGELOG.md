@@ -2,6 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Android: typed sessions with **Live microphone** off show what Freefall is doing instead of "Microphone unavailable".
+- Android: a TV in standby is always reported as off. Sometimes the app said only that the TV closed the connection.
+
 ## [0.18.0]
 
 ### Added
