@@ -611,7 +611,10 @@ pub enum BarAction {
     CancelSignIn,
     SignOut,
     EditAccount(auth::AccountEdit),
-    RefreshProfiles(uuid::Uuid),
+    CheckProfileUsage {
+        id: uuid::Uuid,
+        accounts: auth::Accounts,
+    },
     RefreshAuth,
     CheckForUpdates {
         manual: bool,
@@ -1312,7 +1315,11 @@ enum BarEvent {
     WakeError(String),
     /// Live microphone state of the active session; `None` when it has no microphone track.
     LiveMic(Option<bool>),
-    ProfileUsage(uuid::Uuid, Option<auth::Profile>, Option<accounts::Usage>),
+    ProfileUsage {
+        id: uuid::Uuid,
+        profile: Option<auth::Profile>,
+        reading: Result<crate::usage::Usage, crate::usage::Failure>,
+    },
     #[cfg(any(windows, test))]
     WindowsMonitors(Vec<WindowsMonitorInfo>),
     /// Live desktop overlay visibility of the active session or preview; `None` when unavailable.
@@ -1368,6 +1375,7 @@ pub struct BarState {
     pub connection: ConnectionState,
     pub auth_status: AuthStatus,
     account_editor: accounts::Editor,
+    profile_usage: accounts::ProfileUsage,
     pub sign_in: SignInUiState,
     pub bar_visible: bool,
     pub close_to_tray: bool,
@@ -1434,6 +1442,7 @@ impl BarState {
             connection: ConnectionState::Disconnected,
             auth_status: AuthStatus::Unknown,
             account_editor: accounts::Editor::default(),
+            profile_usage: accounts::ProfileUsage::default(),
             sign_in: SignInUiState::Idle,
             bar_visible: true,
             close_to_tray,
@@ -1978,9 +1987,14 @@ impl BarState {
         }
     }
 
+    fn forget_current_usage(&mut self) {
+        self.profile_usage
+            .forget(self.base_opts.accounts.current.as_ref());
+    }
+
     pub fn sign_out(&mut self) -> BarAction {
         self.sign_in = SignInUiState::Idle;
-        self.account_editor.overview = accounts::Overview::default();
+        self.forget_current_usage();
         if !self.is_active() {
             self.status_line = "Signing out…".into();
             self.status_tone = Tone::Info;
@@ -2449,8 +2463,12 @@ impl BarState {
                 }
                 self.push_log(LogKind::Status, text);
             }
-            BarEvent::ProfileUsage(id, profile, result) => {
-                self.account_editor.overview.finish(id, profile, result);
+            BarEvent::ProfileUsage {
+                id,
+                profile,
+                reading,
+            } => {
+                self.profile_usage.finish(id, profile.as_ref(), reading);
             }
             BarEvent::LiveMic(mic) => {
                 self.live_mic = mic;
@@ -2499,9 +2517,6 @@ impl BarState {
             }
             BarEvent::AccountsChanged(result) => self.accounts_changed(result),
             BarEvent::AuthStatus(status) => {
-                if self.auth_status != status {
-                    self.account_editor.overview = accounts::Overview::default();
-                }
                 let signed_out = status.is_signed_out();
                 let expired = status.summary().is_some_and(|s| s.expired);
                 self.auth_status = status;
@@ -2570,7 +2585,7 @@ impl BarState {
                 let label = summary.display_label();
                 self.auth_status = AuthStatus::SignedIn(summary);
                 self.sign_in = SignInUiState::Idle;
-                self.account_editor.overview = accounts::Overview::default();
+                self.forget_current_usage();
                 let msg = format!("Signed in as {label}");
                 if !self.is_active() {
                     self.status_line = msg.clone();
@@ -3031,6 +3046,8 @@ fn spawn_driver(
         let update_timer = tokio::time::sleep(AUTO_CHECK_INITIAL_DELAY);
         tokio::pin!(update_timer);
         let mut update_task: Option<tokio::task::JoinHandle<()>> = None;
+        let usage_cancel = CancellationToken::new();
+        let mut usage_checks = tokio::task::JoinSet::new();
 
         if base_opts.wake_word_enabled() {
             wake = Some(WakeHandle::start(
@@ -3751,12 +3768,27 @@ fn spawn_driver(
                             cancel_auth_probe(&mut auth_probe).await;
                             auth_probe = Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
                         }
-                        BarAction::RefreshProfiles(id) => {
-                            let profiles = base_opts.accounts.clone();
+                        BarAction::CheckProfileUsage { id, accounts } => {
+                            let cancel = usage_cancel.clone();
                             let events = events.clone();
                             let repaint = repaint.clone();
-                            tokio::spawn(async move {
-                                accounts::refresh(id,profiles,events,repaint).await;
+                            usage_checks.spawn(async move {
+                                accounts::check_usage(
+                                    &accounts,
+                                    &cancel,
+                                    |account| {
+                                        let cancel = cancel.clone();
+                                        async move { crate::usage::fetch(&account, &cancel).await }
+                                    },
+                                    |profile, reading| {
+                                        emit(
+                                            &events,
+                                            &repaint,
+                                            BarEvent::ProfileUsage { id, profile, reading },
+                                        );
+                                    },
+                                )
+                                .await;
                             });
                         }
                         action @ (BarAction::RefreshAuth | BarAction::EditAccount(_)) => {
@@ -3950,6 +3982,12 @@ fn spawn_driver(
         }
         stop_active(&mut active).await;
         drop_preview(&mut preview).await;
+        // Let a token refresh underway save its result before the runtime stops.
+        usage_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(4), async {
+            while usage_checks.join_next().await.is_some() {}
+        })
+        .await;
     })
 }
 
@@ -6501,9 +6539,6 @@ impl BarApp {
             return;
         }
         let in_progress = self.state.sign_in.is_in_progress();
-        if !in_progress && !self.state.base_opts.accounts.profiles.is_empty() {
-            self.profile_usage_ui(ui);
-        }
         let status = self.state.auth_status.clone();
 
         Frame::new()
@@ -6698,6 +6733,7 @@ impl BarApp {
                     }
                 }
             });
+            self.profile_usage_ui(ui, p);
         }
 
         let note = match &status {

@@ -1,6 +1,10 @@
 //! Profile controls share the existing Account tab, OAuth prompts and status.
 use super::*;
+use crate::usage::{Failure, Usage};
 use auth::AccountEdit;
+use futures_util::{StreamExt, stream};
+
+const MAX_CONCURRENT_CHECKS: usize = 2;
 
 #[derive(Debug, Default)]
 pub(super) struct Editor {
@@ -8,7 +12,6 @@ pub(super) struct Editor {
     confirming: bool,
     error: Option<String>,
     pub pending: bool,
-    pub(super) overview: Overview,
 }
 
 impl Editor {
@@ -22,7 +25,13 @@ impl BarState {
         self.account_editor.pending = false;
         match result {
             Ok(accounts) => {
-                if accounts.current != self.base_opts.accounts.current {
+                let previous = &self.base_opts.accounts.current;
+                if accounts.current == *previous {
+                    // A recheck may have picked up a different sign-in.
+                    self.profile_usage.forget(previous.as_ref());
+                }
+                self.profile_usage.retain(&accounts);
+                if accounts.current != *previous {
                     self.diagnostics = DiagnosticsState::default();
                     self.sign_in = SignInUiState::Idle;
                     self.status_line.clear();
@@ -179,220 +188,286 @@ impl BarApp {
     }
 }
 
-// Each row uses its own profile identity. Avoid selecting an account in the
-// store, even temporarily, and never send auth errors or raw JSON to the bar.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Usage {
-    windows: [Option<(u8, bool)>; 2],
-    reached: bool,
-}
+type Reading = Result<Usage, Failure>;
 
-impl Usage {
-    fn parse(data: &serde_json::Value) -> Option<Self> {
-        let limit = data
-            .get("skydive_rate_limit")
-            .filter(|l| !l.is_null())
-            .unwrap_or(&data["rate_limit"]);
-        let windows = ["primary_window", "secondary_window"].map(|key| {
-            let window = &limit[key];
-            let used = window["used_percent"].as_f64()?;
-            (0.0..=100.0).contains(&used).then(|| {
-                (
-                    used.floor() as u8,
-                    window["is_trial"].as_bool() == Some(true),
-                )
-            })
+/// Report every profile's usage without changing the saved selection. Canceling
+/// starts no further checks but still waits for those underway.
+pub(super) async fn check_usage<F>(
+    accounts: &auth::Accounts,
+    cancel: &CancellationToken,
+    fetch: impl Fn(auth::Accounts) -> F,
+    mut report: impl FnMut(Option<auth::Profile>, Reading),
+) where
+    F: Future<Output = Reading>,
+{
+    let checks = accounts
+        .each_profile()
+        .take_while(|_| !cancel.is_cancelled())
+        .map(|account| {
+            let profile = account.current.clone();
+            let reading = fetch(account);
+            async move { (profile, reading.await) }
         });
-        let reached = limit["limit_reached"].as_bool() == Some(true);
-        (reached || windows.iter().any(Option::is_some)).then_some(Self { windows, reached })
-    }
-
-    async fn fetch(account: &auth::Accounts) -> Option<Self> {
-        let creds = auth::resolve_for(account).await.ok()?;
-        let response = creds
-            .client()
-            .ok()?
-            .get("https://chatgpt.com/backend-api/wham/usage?source=skydive")
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        Self::parse(&response.json().await.ok()?)
-    }
-}
-
-fn profiles(accounts: &auth::Accounts) -> impl Iterator<Item = Option<auth::Profile>> + '_ {
-    std::iter::once(None).chain(accounts.profiles.iter().cloned().map(Some))
-}
-
-pub(super) async fn refresh(
-    id: uuid::Uuid,
-    accounts: auth::Accounts,
-    events: mpsc::UnboundedSender<BarEvent>,
-    repaint: Arc<Mutex<Option<egui::Context>>>,
-) {
-    use futures_util::{StreamExt, stream};
-    let jobs = profiles(&accounts).map(|profile| {
-        let mut selected = accounts.clone();
-        selected.current.clone_from(&profile);
-        async move {
-            let result = tokio::time::timeout(Duration::from_secs(20), Usage::fetch(&selected))
-                .await
-                .ok()
-                .flatten();
-            BarEvent::ProfileUsage(id, profile, result)
-        }
-    });
-    let mut results = stream::iter(jobs).buffer_unordered(2);
-    while let Some(event) = results.next().await {
-        if events.is_closed() {
-            break;
-        }
-        emit(&events, &repaint, event);
+    let mut results = stream::iter(checks).buffer_unordered(MAX_CONCURRENT_CHECKS);
+    while let Some((profile, reading)) = results.next().await {
+        report(profile, reading);
     }
 }
 
 #[derive(Debug)]
-enum Reading {
-    Checking,
-    Unavailable,
-    Known(Usage, Instant),
+struct Row {
+    profile: Option<auth::Profile>,
+    /// `None` while the check is running.
+    reading: Option<(Reading, Instant)>,
 }
 
+/// Latest usage check, keyed by profile so it survives switching between them.
 #[derive(Debug, Default)]
-pub(super) struct Overview {
-    id: Option<uuid::Uuid>,
-    rows: Vec<(Option<auth::Profile>, Reading)>,
+pub(super) struct ProfileUsage {
+    id: uuid::Uuid,
+    rows: Vec<Row>,
 }
 
-impl Overview {
-    fn start(&mut self, accounts: &auth::Accounts) -> uuid::Uuid {
-        let id = uuid::Uuid::new_v4();
-        self.id = Some(id);
-        self.rows = profiles(accounts).map(|p| (p, Reading::Checking)).collect();
-        id
+impl ProfileUsage {
+    fn checking(&self) -> bool {
+        self.rows.iter().any(|row| row.reading.is_none())
+    }
+
+    fn start(&mut self, accounts: &auth::Accounts) -> BarAction {
+        self.id = uuid::Uuid::new_v4();
+        self.rows = accounts
+            .each_profile()
+            .map(|account| Row {
+                profile: account.current,
+                reading: None,
+            })
+            .collect();
+        BarAction::CheckProfileUsage {
+            id: self.id,
+            accounts: accounts.clone(),
+        }
     }
 
     pub(super) fn finish(
         &mut self,
         id: uuid::Uuid,
-        profile: Option<auth::Profile>,
-        usage: Option<Usage>,
+        profile: Option<&auth::Profile>,
+        reading: Reading,
     ) {
-        if self.id != Some(id) {
-            return;
-        }
-        if let Some((_, entry)) = self.rows.iter_mut().find(|(p, _)| *p == profile)
-            && matches!(entry, Reading::Checking)
+        if self.id == id
+            && let Some(row) = self
+                .rows
+                .iter_mut()
+                .find(|row| row.profile.as_ref() == profile)
         {
-            *entry = usage.map_or(Reading::Unavailable, |u| Reading::Known(u, Instant::now()));
+            row.reading = Some((reading, Instant::now()));
         }
+    }
+
+    /// Drop a profile whose sign-in changed, along with any check still running for it.
+    pub(super) fn forget(&mut self, profile: Option<&auth::Profile>) {
+        self.rows.retain(|row| row.profile.as_ref() != profile);
+    }
+
+    fn retain(&mut self, accounts: &auth::Accounts) {
+        self.rows.retain(|row| {
+            row.profile
+                .as_ref()
+                .is_none_or(|p| accounts.profiles.contains(p))
+        });
+    }
+}
+
+fn age_label(age: Duration) -> String {
+    match age.as_secs() / 60 {
+        0 => "just now".into(),
+        minutes @ 1..60 => format!("{minutes} min ago"),
+        minutes => format!("{} h ago", minutes / 60),
     }
 }
 
 impl BarApp {
-    pub(super) fn profile_usage_ui(&mut self, ui: &mut egui::Ui) {
-        let overview = &mut self.state.account_editor.overview;
-        let busy = overview
-            .rows
-            .iter()
-            .any(|(_, r)| matches!(r, Reading::Checking));
-        let clicked = ui.add_enabled(!busy,egui::Button::new("Check all profiles"))
-            .on_hover_text("Check Skydive usage once for Default and every named profile. Saved logins may refresh.").clicked();
-        if clicked {
-            let id = overview.start(&self.state.base_opts.accounts);
-            self.dispatch(BarAction::RefreshProfiles(id));
+    pub(super) fn profile_usage_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.state.base_opts.accounts.profiles.is_empty() {
             return;
         }
-        for (profile, reading) in &overview.rows {
+        ui.add_space(4.0);
+        let checking = self.state.profile_usage.checking();
+        if button(
+            ui,
+            if checking { "Checking…" } else { "Check all profiles" },
+            p.ghost_tint(),
+            Lead::None,
+            !checking,
+            ButtonSpec::CHIP,
+        )
+        .on_hover_text(
+            "Check Skydive usage once for Default and every named profile. Saved sign-ins may refresh.",
+        )
+        .clicked()
+        {
+            let action = self
+                .state
+                .profile_usage
+                .start(&self.state.base_opts.accounts);
+            self.dispatch(action);
+        }
+        for row in &self.state.profile_usage.rows {
+            let name = row.profile.as_ref().map_or("Default", |p| &p.name);
             ui.horizontal_wrapped(|ui| {
-                if let Some(p) = profile {
-                    ui.label(&p.name);
-                } else {
-                    ui.label("Default");
-                }
-                match reading {
-                    Reading::Checking => {
-                        ui.spinner();
+                ui.label(RichText::new(name).size(12.).strong());
+                let (text, color) = match &row.reading {
+                    None => ("Checking…".to_owned(), p.muted),
+                    Some((Err(failure), _)) => (failure.to_string(), p.amber),
+                    Some((Ok(usage), checked)) => {
+                        ui.ctx().request_repaint_after(Duration::from_secs(30));
+                        (
+                            format!("{usage} · {}", age_label(checked.elapsed())),
+                            if usage.reached { p.amber } else { p.muted },
+                        )
                     }
-                    Reading::Unavailable => {
-                        ui.label("Unavailable");
-                    }
-                    Reading::Known(usage, time) => {
-                        for (index, window) in usage.windows.iter().enumerate() {
-                            if let Some((used, trial)) = window {
-                                ui.label(if *trial {
-                                    "Trial"
-                                } else if index == 0 {
-                                    "Primary"
-                                } else {
-                                    "Secondary"
-                                });
-                                ui.monospace(used.to_string());
-                                ui.label("% used");
-                            }
-                        }
-                        if usage.reached {
-                            ui.label("Limit reached");
-                        }
-                        ui.monospace(time.elapsed().as_secs().to_string());
-                        ui.label("s ago");
-                        ui.ctx().request_repaint_after(Duration::from_secs(10));
-                    }
-                }
+                };
+                ui.label(RichText::new(text).size(12.).color(color));
             });
         }
     }
 }
 
 #[cfg(test)]
-mod overview_tests {
+mod tests {
     use super::*;
+    use clap::Parser;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn late_failure_and_duplicate_results_are_scoped_to_their_profile() -> Result<()> {
+    fn usage(used: u8) -> Usage {
+        Usage::parse(&json!({"rate_limit": {"primary_window": {"used_percent": used}}})).unwrap()
+    }
+
+    fn accounts(path: &Path, names: &[&str]) -> Result<auth::Accounts> {
+        names.iter().try_fold(auth::Accounts::default(), |a, name| {
+            a.edit_at(path, AccountEdit::Add((*name).into()))
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checks_each_profile_as_itself_with_bounded_concurrency() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("freefall/auth.json");
-        let accounts = auth::Accounts::default().edit_at(&path, AccountEdit::Add("工作".into()))?;
-        let selected = accounts.current.clone();
-        let mut view = Overview::default();
-        let old = view.start(&accounts);
-        let current = view.start(&accounts);
-        let known = Usage::parse(&json!({"rate_limit":{"primary_window":{"used_percent":0}}}));
-        view.finish(old, None, None);
-        assert!(matches!(view.rows[0].1, Reading::Checking));
-        view.finish(current, selected.clone(), known);
-        view.finish(current, None, None);
-        view.finish(current, selected.clone(), None);
-        assert!(matches!(view.rows[0].1, Reading::Unavailable));
-        assert!(matches!(view.rows[1].1, Reading::Known(..)));
+        let path = dir.path().join("auth.json");
+        let accounts = accounts(&path, &["Work", "Home", "Lab", "Spare"])?;
+        let saved = std::fs::read(&path)?;
+        let (running, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut seen = Vec::new();
+        check_usage(
+            &accounts,
+            &CancellationToken::new(),
+            |account| {
+                let (running, peak) = (&running, &peak);
+                async move {
+                    peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    if account.label() == "Home" {
+                        return Err(Failure::SignIn);
+                    }
+                    Ok(usage(account.label().len() as u8))
+                }
+            },
+            |profile, reading| seen.push((profile.map(|p| p.name), reading)),
+        )
+        .await;
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
-            auth::Accounts::load_at(Some(&path), None, false)?.current,
-            selected
+            seen,
+            [
+                (None, Ok(usage(7))),
+                (Some("Home".into()), Err(Failure::SignIn)),
+                (Some("Lab".into()), Ok(usage(3))),
+                (Some("Spare".into()), Ok(usage(5))),
+                (Some("Work".into()), Ok(usage(4))),
+            ]
         );
+        assert_eq!(peak.into_inner(), MAX_CONCURRENT_CHECKS);
+        assert_eq!(std::fs::read(&path)?, saved);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canceling_finishes_running_checks_and_starts_no_more() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let accounts = accounts(&dir.path().join("auth.json"), &["Work", "Home", "Lab"])?;
+        let cancel = CancellationToken::new();
+        let finished = AtomicUsize::new(0);
+        let check = check_usage(
+            &accounts,
+            &cancel,
+            |_| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok(usage(1))
+            },
+            |_, _| {},
+        );
+        tokio::join!(check, async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            cancel.cancel();
+        });
+        assert_eq!(finished.into_inner(), MAX_CONCURRENT_CHECKS);
         Ok(())
     }
 
     #[test]
-    fn separate_trial_zero_missing_and_reached_values() {
-        let u = Usage::parse(
-            &json!({"skydive_rate_limit":{"primary_window":{"used_percent":0,"is_trial":true}},
-            "rate_limit":{"primary_window":{"used_percent":91}}}),
-        )
-        .unwrap();
-        assert_eq!(u.windows, [Some((0, true)), None]);
-        assert!(
-            Usage::parse(&json!({"rate_limit":{"limit_reached":true}}))
-                .unwrap()
-                .reached
-        );
-        for invalid in [json!(null), json!(101), json!("error"), json!(-1)] {
-            assert!(
-                Usage::parse(&json!({"rate_limit":{"primary_window":{"used_percent":invalid}}}))
-                    .is_none()
-            );
-        }
+    fn readings_follow_profiles_across_selection_removal_and_sign_out() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("auth.json");
+        let accounts = accounts(&path, &["Work", "Home"])?;
+        let [work, home] = &accounts.profiles[..] else {
+            panic!("expected two profiles")
+        };
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        state.base_opts.accounts = accounts.clone();
+        let names = |state: &BarState| -> Vec<Option<String>> {
+            let rows = &state.profile_usage.rows;
+            rows.iter()
+                .map(|r| r.profile.as_ref().map(|p| p.name.clone()))
+                .collect()
+        };
+        let result = |id, profile: Option<&auth::Profile>, used| BarEvent::ProfileUsage {
+            id,
+            profile: profile.cloned(),
+            reading: Ok(usage(used)),
+        };
+
+        state.profile_usage.start(&accounts);
+        let stale = state.profile_usage.id;
+        state.profile_usage.start(&accounts);
+        let id = state.profile_usage.id;
+        state.apply_bar_event(result(stale, None, 99));
+        assert!(state.profile_usage.rows.iter().all(|r| r.reading.is_none()));
+        state.apply_bar_event(result(id, Some(work), 40));
+
+        // Switching keeps readings, and checks underway still land.
+        let switched = accounts.edit_at(&path, AccountEdit::Select(Some(work.clone())))?;
+        state.apply_bar_event(BarEvent::AccountsChanged(Ok(switched.clone())));
+        state.apply_bar_event(result(id, None, 10));
+        state.apply_bar_event(result(id, Some(home), 20));
+        assert!(!state.profile_usage.checking());
+        assert_eq!(names(&state).len(), 3);
+
+        // Signing out discards only that profile, including a late result.
+        state.sign_out();
+        state.apply_bar_event(result(id, Some(work), 40));
+        assert_eq!(names(&state), [None, Some("Home".into())]);
+
+        // The driver reports the same selection after a recheck.
+        state.profile_usage.start(&switched);
+        state.apply_bar_event(BarEvent::AccountsChanged(Ok(switched.clone())));
+        assert_eq!(names(&state), [None, Some("Home".into())]);
+
+        let on_home = switched.edit_at(&path, AccountEdit::Select(Some(home.clone())))?;
+        state.apply_bar_event(BarEvent::AccountsChanged(Ok(on_home.clone())));
+        let removed = on_home.edit_at(&path, AccountEdit::RemoveCurrent)?;
+        state.apply_bar_event(BarEvent::AccountsChanged(Ok(removed)));
+        assert_eq!(names(&state), [None]);
+        Ok(())
     }
 }
