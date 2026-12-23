@@ -1333,6 +1333,16 @@ fn format_compact_number(value: f64) -> String {
     }
 }
 
+fn target_mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Linux => "Linux",
+        Mode::Windows => "Windows",
+        Mode::Ios => "iPhone",
+        Mode::Android => "Android",
+        Mode::Sandbox => "Sandbox",
+    }
+}
+
 fn host_desktop_mode_for(mode: Mode) -> Option<Mode> {
     if cfg!(target_os = "linux") && matches!(mode, Mode::Linux | Mode::Ios) {
         Some(Mode::Linux)
@@ -1608,22 +1618,22 @@ impl BarState {
         }
     }
 
-    /// Whether the bar can switch between the host desktop mode and iPhone (`Mode::Ios`).
-    pub fn can_switch_ios(&self) -> bool {
-        self.host_desktop_mode.is_some()
+    /// Target modes selectable from the bar's target dropdown (empty in sandbox/android bars).
+    pub fn available_target_modes(&self) -> Vec<Mode> {
+        match self.host_desktop_mode {
+            Some(desktop) => vec![desktop, Mode::Ios],
+            None => Vec::new(),
+        }
     }
 
-    /// Toggle between the host desktop mode and iPhone (`Mode::Ios`) while disconnected.
-    pub fn toggle_ios_mode(&mut self) -> Option<BarAction> {
-        let desktop = self.host_desktop_mode?;
-        if self.is_active() {
+    /// Switch the bar's capture target while disconnected.
+    pub fn select_mode(&mut self, next: Mode) -> Option<BarAction> {
+        if self.is_active()
+            || self.base_opts.mode == next
+            || !self.available_target_modes().contains(&next)
+        {
             return None;
         }
-        let next = if self.base_opts.mode == Mode::Ios {
-            desktop
-        } else {
-            Mode::Ios
-        };
         self.base_opts.mode = next;
         self.compositor = detected_compositor(next);
         self.layer_shell_available = typewriter_supported_for(next, self.compositor);
@@ -5872,26 +5882,39 @@ impl BarApp {
                 })
                 .rect
                 .right();
-            if self.state.can_switch_ios() {
-                let mut ios_selected = self.state.base_opts.mode == Mode::Ios;
-                let ios_btn = toggle_chip(
-                    ui,
-                    &p,
-                    &mut ios_selected,
-                    "iPhone",
-                    !self.state.is_active(),
-                    false,
-                )
-                .on_hover_text(if self.state.is_active() {
-                    "Disconnect before switching between desktop and iPhone"
-                } else if ios_selected {
-                    "Click to return to desktop mode"
-                } else {
-                    "Control a connected iPhone via WebDriverAgent (opens live mirror window)"
-                });
-                drag_left = ios_btn.rect.right();
-                if ios_btn.clicked()
-                    && let Some(action) = self.state.toggle_ios_mode()
+            let targets = self.state.available_target_modes();
+            if !targets.is_empty() {
+                let mut selected = self.state.base_opts.mode;
+                let idle = !self.state.is_active();
+                let combo = ui
+                    .add_enabled_ui(idle, |ui| {
+                        egui::ComboBox::from_id_salt("bar_target_mode")
+                            .width(96.0)
+                            .selected_text(
+                                RichText::new(target_mode_label(selected))
+                                    .size(12.0)
+                                    .color(if idle { p.text } else { p.muted }),
+                            )
+                            .show_ui(ui, |ui| {
+                                for mode in &targets {
+                                    ui.selectable_value(
+                                        &mut selected,
+                                        *mode,
+                                        target_mode_label(*mode),
+                                    );
+                                }
+                            })
+                    })
+                    .inner
+                    .response
+                    .on_hover_text(if idle {
+                        "Choose capture target (desktop, iPhone, or other remote target)"
+                    } else {
+                        "Disconnect before switching targets"
+                    });
+                drag_left = combo.rect.right();
+                if selected != self.state.base_opts.mode
+                    && let Some(action) = self.state.select_mode(selected)
                 {
                     self.dispatch(action);
                 }
@@ -14264,7 +14287,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_toggles_between_desktop_and_ios_only_when_disconnected() {
+    fn bar_target_dropdown_switches_modes_only_when_disconnected() {
         let desktop = if cfg!(target_os = "linux") {
             "linux"
         } else if cfg!(windows) {
@@ -14274,33 +14297,41 @@ mod tests {
         };
         let opts = Options::parse_from(["freefall", "--mode", desktop, "--bar", "--no-mic"]);
         let mut state = BarState::new(opts);
-        assert!(state.can_switch_ios());
-        assert_eq!(state.toggle_ios_mode(), Some(BarAction::SetMode(Mode::Ios)));
-        assert_eq!(state.base_opts.mode, Mode::Ios);
-
-        // Switching is blocked while connected/connecting.
-        state.connection = ConnectionState::Connected;
-        assert_eq!(state.toggle_ios_mode(), None);
-        assert_eq!(state.base_opts.mode, Mode::Ios);
-
-        // Switching back works once disconnected.
-        state.connection = ConnectionState::Disconnected;
         let expected_desktop = if cfg!(target_os = "linux") {
             Mode::Linux
         } else {
             Mode::Windows
         };
         assert_eq!(
-            state.toggle_ios_mode(),
+            state.available_target_modes(),
+            vec![expected_desktop, Mode::Ios]
+        );
+        assert_eq!(state.select_mode(expected_desktop), None);
+        assert_eq!(
+            state.select_mode(Mode::Ios),
+            Some(BarAction::SetMode(Mode::Ios))
+        );
+        assert_eq!(state.base_opts.mode, Mode::Ios);
+
+        // Switching is blocked while connected/connecting.
+        state.connection = ConnectionState::Connected;
+        assert_eq!(state.select_mode(expected_desktop), None);
+        assert_eq!(state.base_opts.mode, Mode::Ios);
+
+        // Switching back works once disconnected.
+        state.connection = ConnectionState::Disconnected;
+        assert_eq!(
+            state.select_mode(expected_desktop),
             Some(BarAction::SetMode(expected_desktop))
         );
         assert_eq!(state.base_opts.mode, expected_desktop);
 
-        // Sandbox and Android bars do not offer desktop <-> iOS switching.
-        let sandbox = BarState::new(Options::parse_from([
+        // Sandbox and Android bars do not offer target switching.
+        let mut sandbox = BarState::new(Options::parse_from([
             "freefall", "--mode", "sandbox", "--bar", "--no-mic",
         ]));
-        assert!(!sandbox.can_switch_ios());
+        assert!(sandbox.available_target_modes().is_empty());
+        assert_eq!(sandbox.select_mode(Mode::Ios), None);
     }
 
     #[test]
