@@ -72,6 +72,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -1123,6 +1124,12 @@ private fun ComposerBar(
     onDictate: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val focus = LocalFocusManager.current
+    val send = {
+        // The keyboard would cover the preview and the reply.
+        focus.clearFocus()
+        onSend()
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -1136,7 +1143,7 @@ private fun ComposerBar(
             maxLines = 3,
             shape = RoundedCornerShape(24.dp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { onSend() }),
+            keyboardActions = KeyboardActions(onSend = { send() }),
             colors =
                 OutlinedTextFieldDefaults.colors(
                     focusedContainerColor = colors.surfaceContainerLowest,
@@ -1147,7 +1154,7 @@ private fun ComposerBar(
         )
         val hasText = draft.isNotBlank()
         Surface(
-            onClick = if (hasText) onSend else onDictate,
+            onClick = if (hasText) send else onDictate,
             shape = CircleShape,
             color = if (hasText) colors.primary else colors.surfaceContainerHigh,
             border = if (hasText) null else BorderStroke(1.dp, colors.outlineVariant),

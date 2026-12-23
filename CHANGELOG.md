@@ -7,6 +7,8 @@ All notable changes to Freefall are documented in this file.
 ### Fixed
 - Android: typed sessions with **Live microphone** off show what Freefall is doing instead of "Microphone unavailable".
 - Android: a TV in standby is always reported as off. Sometimes the app said only that the TV closed the connection.
+- Android: Skydive is told to leave the TV as you set it. It could reopen an app after you pressed Home.
+- Android: the keyboard closes after you send a request, so it no longer covers the live preview and the reply.
 
 ## [0.18.0]
 

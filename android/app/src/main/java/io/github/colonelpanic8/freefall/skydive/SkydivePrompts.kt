@@ -78,7 +78,10 @@ object SkydivePrompts {
             "play, pause, stop, rewind, fastforward and menu keys work as remote buttons. The scroll " +
             "wheel scrolls the view under the pointer. Use computer.text only while an on-screen text " +
             "field is focused; on-screen keyboards that refuse it need clicks. Modifier keys and " +
-            "keyboard shortcuts are unavailable. Skydive has no built-in TV profile, so its general " +
+            "keyboard shortcuts are unavailable. The user can also change the screen with a remote or " +
+            "from their phone. Once a request is finished, leave the screen as they set it and do not " +
+            "repeat the request. While an HDMI input is showing, buttons can reach the connected console " +
+            "or player, so press them only when the user asks. Skydive has no built-in TV profile, so its general " +
             "keyboard and app control instructions describe macOS. This TV is not a Mac: it has no menu " +
             "bar, Dock or Spotlight. Follow the instructions here wherever they differ. Some video apps show a " +
             "black picture because their content is protected. Your replies can appear briefly as a " +
