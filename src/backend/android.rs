@@ -129,6 +129,7 @@ impl Android {
                     "enter" | "return" => "66",
                     "backspace" => "67",
                     "escape" => "4",
+                    "home" => "3",
                     "space" => "62",
                     "tab" => "61",
                     "up" => "19",
