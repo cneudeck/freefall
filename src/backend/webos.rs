@@ -1896,8 +1896,9 @@ impl Webos {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let key = cmd["key"]
+                let key = cmd["name"]
                     .as_str()
+                    .or_else(|| cmd["key"].as_str())
                     .map(str::to_ascii_lowercase)
                     .unwrap_or_default();
                 if key == "spotlight" || keys_arr.iter().any(|k| k == "spotlight") {
@@ -2205,6 +2206,9 @@ mod tests {
             .execute("computer.press", &json!({ "key": "home" }))
             .await?;
         input
+            .execute("computer.hotkey", &json!({ "name": "spotlight" }))
+            .await?;
+        input
             .execute("computer.text", &json!({ "text": "hello\n" }))
             .await?;
         input
@@ -2217,7 +2221,10 @@ mod tests {
 
         let ptr_log = pointer_events.lock().unwrap().clone();
         assert!(ptr_log.iter().any(|m| m == "type:click\n\n"));
-        assert!(ptr_log.iter().any(|m| m == "type:button\nname:HOME\n\n"));
+        let homes = ptr_log
+            .iter()
+            .filter(|m| *m == "type:button\nname:HOME\n\n");
+        assert_eq!(homes.count(), 2);
         assert!(ptr_log.iter().any(|m| m.starts_with("type:scroll\n")));
 
         let req_log = ssap_requests.lock().unwrap().clone();
