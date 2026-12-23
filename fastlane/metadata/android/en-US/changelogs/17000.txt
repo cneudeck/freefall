@@ -1,0 +1,2 @@
+* Added: Control bar target selector dropdown in the expanded header so desktop sessions (`Linux` / `Windows`) can switch between desktop, `iPhone`, and paired LG webOS TVs (or discover and pair a new TV via `LG TV…`) while disconnected without relaunching from the terminal.
+* ...see CHANGELOG.md for the rest.

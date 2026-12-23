@@ -2,12 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
-## [Unreleased]
+## [0.17.0]
 
 ### Added
 - Control bar target selector dropdown in the expanded header so desktop sessions (`Linux` / `Windows`) can switch between desktop, `iPhone`, and paired LG webOS TVs (or discover and pair a new TV via `LG TV…`) while disconnected without relaunching from the terminal.
 - LG webOS TV backend (`--mode webos`, `--webos-url`, `--webos-key`, `--webos-mjpeg-url`, `--no-webos-toasts`, plus **Settings → General → LG TV / TV address / TV toasts**): supports on-demand LAN SSDP discovery, cancellable SSAP pairing with status-line countdown and pinned TLS certificate fingerprints stored in `$XDG_STATE_HOME/freefall/webos-tvs.json` (`0600`), unrooted `ssap://tv/executeOneShot` 960×540 JPEG capture (with optional MJPEG override), calibrated Magic Remote pointer/drag/scroll, D-pad/media/HOME/BACK keys, IME text entry, and optional non-blocking LG TV toast notifications for `text1` replies.
-- Automatic Linux USB WebDriverAgent startup and teardown for `--mode ios` (`--ios-usb`, `ios_usb`, `--ios-wda-bundle-id`, `ios_wda_bundle_id`, plus **Settings → General → Phone link / WDA bundle ID / WDA URL / MJPEG URL**): detects an installed `WebDriverAgentRunner` bundle, starts a userspace `go-ios` tunnel, launches `runwda`, forwards ports `8100`/`9100` to `127.0.0.1` via `iproxy`, wakes the phone on connect, and tears down all helpers on disconnect.
+- Automatic Linux USB WebDriverAgent startup and teardown for `--mode ios` (`--ios-usb`, `ios_usb`, `--ios-wda-bundle-id`, `ios_wda_bundle_id`, plus **Settings → General → Phone link / WDA bundle ID / WDA URL / MJPEG URL**): detects an installed `WebDriverAgentRunner` bundle, starts a userspace `go-ios` tunnel, launches `runwda`, forwards ports `8100`/`9100` to `127.0.0.1` via `iproxy`, wakes the phone on connect, and tears down all helpers on disconnect. Needs a running `usbmuxd` service, with `ios` (go-ios) and `iproxy` (libusbmuxd) on `PATH`.
 - Offline **Live view** preview in the control bar for remote mirror targets (`--mode ios`, `--mode webos`), letting you inspect what Skydive sees and test/clear/hide ink before starting a metered session, with seamless zero-restart handoff into **Connect**.
 
 ### Changed
