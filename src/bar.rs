@@ -1323,7 +1323,10 @@ enum BarEvent {
     /// Normalized standby microphone level (`0.0..=1.0`) from the wake-word listener.
     WakeMicLevel(f32),
     DiagnosticsReport(Box<ProbeReport>),
-    Usage(uuid::Uuid, Option<usage::Snapshot>),
+    Usage(
+        uuid::Uuid,
+        Result<crate::usage::Usage, crate::usage::Failure>,
+    ),
     AudioDevices(AudioDeviceList),
     AuthStatus(AuthStatus),
     AccountsChanged(Result<auth::Accounts, String>),
@@ -1518,7 +1521,8 @@ impl BarState {
         let prev_mic_device = self.base_opts.mic_device();
 
         if self.base_opts.loaded_config.usage_reminders != cfg.usage_reminders {
-            self.usage.disconnected();
+            self.usage.check_soon();
+            self.usage.dismiss_notice();
         }
         self.base_opts.apply_config(cfg);
         self.close_to_tray = self.base_opts.close_to_tray();
@@ -1950,7 +1954,7 @@ impl BarState {
     }
 
     fn on_session_disconnected(&mut self, was_active: bool) {
-        self.usage.disconnected();
+        self.usage.dismiss_notice();
         self.live_planner = None;
         self.planner_status = None;
         self.applied_session_context = None;
@@ -2504,17 +2508,17 @@ impl BarState {
                 self.status_tone = Tone::Error;
                 self.push_log(LogKind::Error, msg);
             }
-            BarEvent::Usage(id, result) => self.usage.finish(id, result, Instant::now()),
-            BarEvent::AccountsChanged(result) => {
-                self.usage = usage::Meter::default();
-                self.accounts_changed(result);
+            BarEvent::Usage(id, result) => {
+                let remind = self.usage_reminders_active();
+                if let Some(text) = self.usage.finish(id, result, remind, Instant::now()) {
+                    self.push_log(LogKind::Status, text);
+                }
             }
+            BarEvent::AccountsChanged(result) => self.accounts_changed(result),
             BarEvent::AuthStatus(status) => {
                 let signed_out = status.is_signed_out();
                 let expired = status.summary().is_some_and(|s| s.expired);
-                if self.auth_status != status {
-                    self.usage = usage::Meter::default();
-                }
+                self.usage.identify(&status);
                 self.auth_status = status;
                 if !self.is_active() && !self.sign_in.is_in_progress() {
                     if signed_out
@@ -2579,8 +2583,9 @@ impl BarState {
             },
             BarEvent::SignInSucceeded(summary) => {
                 let label = summary.display_label();
-                self.usage = usage::Meter::default();
                 self.auth_status = AuthStatus::SignedIn(summary);
+                self.usage.identify(&self.auth_status);
+                self.usage.check_soon();
                 self.sign_in = SignInUiState::Idle;
                 let msg = format!("Signed in as {label}");
                 if !self.is_active() {
@@ -3042,6 +3047,8 @@ fn spawn_driver(
         let update_timer = tokio::time::sleep(AUTO_CHECK_INITIAL_DELAY);
         tokio::pin!(update_timer);
         let mut update_task: Option<tokio::task::JoinHandle<()>> = None;
+        let usage_cancel = CancellationToken::new();
+        let mut usage_checks = tokio::task::JoinSet::new();
 
         if base_opts.wake_word_enabled() {
             wake = Some(WakeHandle::start(
@@ -3669,11 +3676,13 @@ fn spawn_driver(
                             emit_session(&events, &repaint, SessionEvent::Cleared);
                         }
                         BarAction::RefreshUsage(id) => {
+                            while usage_checks.try_join_next().is_some() {}
                             let accounts = base_opts.accounts.clone();
+                            let cancel = usage_cancel.clone();
                             let events = events.clone();
                             let repaint = repaint.clone();
-                            tokio::spawn(async move {
-                                let result = usage::fetch(&accounts).await;
+                            usage_checks.spawn(async move {
+                                let result = crate::usage::fetch(&accounts, &cancel).await;
                                 emit(&events, &repaint, BarEvent::Usage(id, result));
                             });
                         }
@@ -3962,6 +3971,7 @@ fn spawn_driver(
         }
         stop_active(&mut active).await;
         drop_preview(&mut preview).await;
+        crate::usage::finish_checks(&usage_cancel, &mut usage_checks).await;
     })
 }
 

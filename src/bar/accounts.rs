@@ -23,6 +23,7 @@ impl BarState {
             Ok(accounts) => {
                 if accounts.current != self.base_opts.accounts.current {
                     self.diagnostics = DiagnosticsState::default();
+                    self.usage = usage::Meter::default();
                     self.sign_in = SignInUiState::Idle;
                     self.status_line.clear();
                     self.status_tone = Tone::Info;
