@@ -98,8 +98,14 @@ esac
         .env("WAYLAND_DISPLAY", "fixture")
         .env("XDG_RUNTIME_DIR", dir.path())
         .env("YDOTOOL_SOCKET", dir.path().join("blocked"))
-        .status()?;
-    assert!(child.success());
+        .output()?;
+    assert!(
+        child.status.success(),
+        "fixture test {test} failed ({})\nstdout:\n{}\nstderr:\n{}",
+        child.status,
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr),
+    );
     assert_eq!(fs::read_to_string(dir.path().join("started"))?, test);
     Ok(())
 }

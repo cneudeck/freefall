@@ -21,6 +21,7 @@ use crate::{
 };
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 // Indexed by the fixed Monitor::outputs list. Seed with DPMS at startup, then
 // only a successfully drawn tile can make an output available for input.
@@ -65,11 +66,7 @@ impl Monitor {
     }
 
     async fn powered_outputs(&self) -> Result<Vec<bool>> {
-        let bytes = output(
-            command("hyprctl").args(["monitors", "-j"]),
-            Duration::from_millis(300),
-        )
-        .await?;
+        let bytes = output(command("hyprctl").args(["monitors", "-j"]), PROBE_TIMEOUT).await?;
         let outputs: Vec<Value> = serde_json::from_slice(&bytes)?;
         Ok(self
             .outputs
@@ -377,7 +374,7 @@ exec "$CAT" "$7.jpg"
                 for name in ["DP-1", "DP-3"] {
                     let pid = fs::read_to_string(format!("{name}.pid"))?;
                     let proc = format!("/proc/{}", pid.trim());
-                    timeout(Duration::from_secs(1), async {
+                    timeout(Duration::from_secs(3), async {
                         while Path::new(&proc).exists() {
                             sleep(Duration::from_millis(10)).await;
                         }

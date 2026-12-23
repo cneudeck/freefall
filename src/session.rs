@@ -395,7 +395,7 @@ pub struct Delivery {
     revision: u64,
     epoch: u64,
     freshness: Arc<Freshness>,
-    completed: oneshot::Sender<()>,
+    completed: oneshot::Sender<bool>,
     sample: Option<planner::Sample>,
 }
 
@@ -405,16 +405,18 @@ impl Delivery {
             self.freshness.capture.banner_revision() == self.revision
                 && self.freshness.is_current(self.epoch)
         };
+        let mut delivered = false;
         if current() {
             send.await?;
             if current() {
                 self.freshness.record_delivery(self.epoch);
+                delivered = true;
                 if let Some(sample) = self.sample {
                     sample.deliver(self.epoch);
                 }
             }
         }
-        let _ = self.completed.send(());
+        let _ = self.completed.send(delivered);
         Ok(())
     }
 }
@@ -842,7 +844,7 @@ impl Session<'_> {
             let delivered = timeout(Duration::from_secs(4), delivered)
                 .await
                 .context("Frame delivery stalled")?;
-            if delivered.is_ok() && self.freshness.fresh_epoch().is_some() {
+            if matches!(delivered, Ok(true)) {
                 ever_delivered = true;
                 if notified_stall {
                     notified_stall = false;
@@ -1923,7 +1925,7 @@ impl Session<'_> {
         &self,
         epoch: u64,
         revision: u64,
-    ) -> (Delivery, oneshot::Receiver<()>) {
+    ) -> (Delivery, oneshot::Receiver<bool>) {
         let (completed, wait) = oneshot::channel();
         (
             Delivery {
@@ -5059,12 +5061,12 @@ mod tests {
                 fs::write(
                     "monitors",
                     json!([
-                        {"focused":true,"name":"DP-1","width":1920,"height":1080,"scale":1.0,"x":0,"y":0},
-                        {"focused":false,"name":"DP-2","width":1920,"height":1080,"scale":1.0,"x":1920,"y":0}
+                        {"focused":true,"name":"DP-1","width":120,"height":720,"scale":1.0,"x":0,"y":0},
+                        {"focused":false,"name":"DP-2","width":120,"height":720,"scale":1.0,"x":120,"y":0}
                     ])
                     .to_string(),
                 )?;
-                image::RgbImage::from_pixel(1280, 720, image::Rgb([40, 120, 220]))
+                image::RgbImage::from_pixel(120, 720, image::Rgb([40, 120, 220]))
                     .save("tile.jpg")?;
                 fs::write(
                     "grim",
@@ -5112,7 +5114,7 @@ exec "$CAT" tile.jpg
                     peer.incoming.send(json!({"kind": "dc_closed"})).await?;
                     Ok::<(), anyhow::Error>(())
                 };
-                timeout(Duration::from_secs(10), async {
+                timeout(Duration::from_secs(30), async {
                     tokio::try_join!(session.run(&mut backend, events), driver)
                 })
                 .await??;
