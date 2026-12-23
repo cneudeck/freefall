@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.18.0" date="2026-12-23">
+      <description>
+        <p>Controls an LG webOS TV from the Android app, adds a continuous planner mode, and gives Skydive accurate instructions for Windows, Linux, iPhone, Android and TV sessions.</p>
+      </description>
+    </release>
     <release version="0.17.0" date="2026-12-23">
       <description>
         <p>Controls LG webOS TVs, starts iPhone control over USB on Linux, lets you pick the target from the control bar, and shows phones and TVs in a floating live view that you can open before connecting.</p>

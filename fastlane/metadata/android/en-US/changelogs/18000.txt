@@ -1,0 +1,2 @@
+* Added: Android: control an LG webOS TV from the phone. **LG TV…** on the start screen finds TVs on the network and pairs with one, and later sessions can target **This phone** or the TV. TV sessions keep running while the phone is locked and show a live preview with Back, Home and tap controls. **Settings → LG TV** turns off replies on the TV and forgets saved TVs. Shizuku is not needed.
+* ...see CHANGELOG.md for the rest.
