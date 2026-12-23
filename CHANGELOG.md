@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- The Windows control bar no longer shows black wedges outside its rounded corners when collapsed or expanded.
+
 ## [0.15.0]
 
 ### Added

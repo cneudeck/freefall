@@ -52,11 +52,16 @@ use crate::{
 };
 
 mod accounts;
+mod history;
 #[cfg(target_os = "linux")]
 mod hyprland;
 mod planner;
 #[cfg(any(windows, test))]
+mod windows_corners;
+#[cfg(any(windows, test))]
 mod windows_drag;
+#[cfg(any(windows, test))]
+mod windows_shortcuts;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -573,6 +578,7 @@ impl DiagnosticsState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarAction {
     BarInput,
+    BrowseMemory(uuid::Uuid, Option<crate::task_memory::Deletion>),
     Connect {
         prompt: Option<String>,
         mic: bool,
@@ -779,6 +785,8 @@ pub struct SettingsEditor {
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
     pub close_to_tray: bool,
+    windows_show_hotkey: Option<String>,
+    windows_stop_hotkey: Option<String>,
     pub auto_update: bool,
     pub reasoning_effort: String,
     pub fps: f64,
@@ -790,6 +798,7 @@ pub struct SettingsEditor {
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
     pub ios_view: IosView,
+    windows_action_speed: crate::config::ActionSpeed,
     pub monitors: Monitors,
     pub context: String,
     pub mic: bool,
@@ -839,6 +848,8 @@ impl SettingsEditor {
             base_config: cfg.clone(),
             bar_theme: cfg.bar_theme.unwrap_or_default(),
             close_to_tray: cfg.close_to_tray.unwrap_or(false),
+            windows_show_hotkey: cfg.windows_show_hotkey.clone(),
+            windows_stop_hotkey: cfg.windows_stop_hotkey.clone(),
             auto_update: cfg
                 .auto_update
                 .unwrap_or(crate::config::DEFAULT_AUTO_UPDATE),
@@ -855,6 +866,7 @@ impl SettingsEditor {
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
             ios_view: cfg.ios_view.unwrap_or_default(),
+            windows_action_speed: cfg.windows_action_speed.unwrap_or_default(),
             monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
             mic: cfg.mic.unwrap_or(crate::config::DEFAULT_MIC),
@@ -951,6 +963,8 @@ impl SettingsEditor {
         };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
+            windows_show_hotkey: self.windows_show_hotkey.clone(),
+            windows_stop_hotkey: self.windows_stop_hotkey.clone(),
             close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
             auto_update: merge_setting(
                 base.auto_update,
@@ -996,6 +1010,11 @@ impl SettingsEditor {
             ios_wda_url: base.ios_wda_url.clone(),
             ios_mjpeg_url: base.ios_mjpeg_url.clone(),
             ios_view: merge_setting(base.ios_view, self.ios_view, IosView::default()),
+            windows_action_speed: merge_setting(
+                base.windows_action_speed,
+                self.windows_action_speed,
+                crate::config::ActionSpeed::default(),
+            ),
             actions: self.actions.clone(),
         };
         cfg.validate()?;
@@ -1306,6 +1325,7 @@ impl TrayCommandEffect {
 
 #[derive(Clone, Debug)]
 enum BarEvent {
+    Memory(uuid::Uuid, Option<crate::task_memory::Listing>),
     Session(SessionEvent),
     WakeStatus {
         listening: bool,
@@ -1330,6 +1350,8 @@ enum BarEvent {
     SignInCancelled,
     /// Another `freefall --bar` launch asked this instance to show and focus its window.
     Activate,
+    #[cfg(any(windows, test))]
+    Hotkey(i32, isize),
     /// Action triggered from the desktop system tray icon or menu.
     Tray(TrayCommand),
     UpdateCheckResult {
@@ -1369,6 +1391,7 @@ pub struct BarState {
     pub connection: ConnectionState,
     pub auth_status: AuthStatus,
     account_editor: accounts::Editor,
+    history: history::Browser,
     pub sign_in: SignInUiState,
     pub bar_visible: bool,
     pub close_to_tray: bool,
@@ -1404,6 +1427,8 @@ pub struct BarState {
     pub logs: VecDeque<LogEntry>,
     pub log_copy_feedback: Option<(LogCopyFeedback, Instant)>,
     pub double_escape: DoubleEscape,
+    #[cfg(any(windows, test))]
+    shortcuts: windows_shortcuts::Bindings,
 }
 
 impl BarState {
@@ -1435,6 +1460,7 @@ impl BarState {
             connection: ConnectionState::Disconnected,
             auth_status: AuthStatus::Unknown,
             account_editor: accounts::Editor::default(),
+            history: history::Browser::default(),
             sign_in: SignInUiState::Idle,
             bar_visible: true,
             close_to_tray,
@@ -1470,6 +1496,8 @@ impl BarState {
             logs: VecDeque::new(),
             log_copy_feedback: None,
             double_escape: DoubleEscape::new(),
+            #[cfg(any(windows, test))]
+            shortcuts: windows_shortcuts::Bindings::default(),
         }
     }
 
@@ -1500,6 +1528,21 @@ impl BarState {
     /// True when the active desktop backend supports Wayland layer-shell animations.
     fn typewriter_supported(&self) -> bool {
         typewriter_supported_for(self.base_opts.mode, self.compositor) && self.layer_shell_available
+    }
+
+    #[cfg(windows)]
+    fn sync_shortcuts(&mut self) {
+        const WARNING: &str = "Global shortcut unavailable. Check Settings → General.";
+        if self.shortcuts.sync(&self.base_opts.loaded_config) {
+            if self.status_line != WARNING {
+                self.status_tone = Tone::Warning;
+                self.status_line = WARNING.into();
+                self.push_log(LogKind::Error, WARNING);
+            }
+        } else if self.status_line == WARNING {
+            self.status_line.clear();
+            self.status_tone = Tone::Info;
+        }
     }
 
     pub fn apply_saved_config(&mut self, cfg: &ConfigFile) -> BarAction {
@@ -1959,6 +2002,7 @@ impl BarState {
     }
 
     pub fn start_sign_in(&mut self, method: SignInMethod) -> BarAction {
+        self.history.close();
         self.sign_in = SignInUiState::Starting;
         self.status_line = "Starting ChatGPT sign-in…".into();
         self.status_tone = Tone::Info;
@@ -1980,6 +2024,7 @@ impl BarState {
     }
 
     pub fn sign_out(&mut self) -> BarAction {
+        self.history.close();
         self.sign_in = SignInUiState::Idle;
         if !self.is_active() {
             self.status_line = "Signing out…".into();
@@ -2038,9 +2083,10 @@ impl BarState {
     }
 
     pub fn connect_action(&mut self) -> Option<BarAction> {
-        if self.is_active() {
+        if self.is_active() || self.history.busy() {
             return None;
         }
+        self.history.close();
         let draft = self.prompt_draft.trim().to_owned();
         let prompt = if draft.is_empty() {
             None
@@ -2372,6 +2418,7 @@ impl BarState {
         match cmd {
             TrayCommand::ToggleVisible => {
                 if self.bar_visible {
+                    self.history.close();
                     self.bar_visible = false;
                     TrayCommandEffect {
                         visibility: Some(false),
@@ -2383,6 +2430,7 @@ impl BarState {
             }
             TrayCommand::ShowBar => self.handle_activate(),
             TrayCommand::HideBar => {
+                self.history.close();
                 self.bar_visible = false;
                 TrayCommandEffect {
                     visibility: Some(false),
@@ -2416,6 +2464,7 @@ impl BarState {
                     | UpdateUiState::Installing { .. } => None,
                     _ => {
                         self.settings.tab = SettingsTab::General;
+                        self.history.close();
                         self.pane = Some(BarPane::Settings);
                         self.request_update_check(true)
                     }
@@ -2436,7 +2485,17 @@ impl BarState {
     }
 
     fn apply_bar_event(&mut self, event: BarEvent) -> Option<TrayCommandEffect> {
+        if matches!(
+            &event,
+            BarEvent::AccountsChanged(_)
+                | BarEvent::SignInSucceeded(_)
+                | BarEvent::Session(SessionEvent::State(_))
+        ) || matches!(&event, BarEvent::AuthStatus(status) if status != &self.auth_status)
+        {
+            self.history.close();
+        }
         match event {
+            BarEvent::Memory(id, result) => self.finish_history(id, result),
             BarEvent::Session(ev) => self.apply_event(ev),
             BarEvent::WakeStatus { listening, text } => {
                 self.wake_ready = listening;
@@ -2584,6 +2643,19 @@ impl BarState {
                     self.status_line = "Sign-in canceled".into();
                     self.status_tone = Tone::Info;
                 }
+            }
+            #[cfg(any(windows, test))]
+            BarEvent::Hotkey(id, param) => {
+                use windows_shortcuts::Shortcut;
+                return Some(match self.shortcuts.action(id, param)? {
+                    Shortcut::Show => self.handle_activate(),
+                    Shortcut::Stop => TrayCommandEffect {
+                        action: Some(
+                            self.trigger_emergency_stop("Session stopped by global shortcut"),
+                        ),
+                        ..TrayCommandEffect::none()
+                    },
+                });
             }
             BarEvent::Activate => return Some(self.handle_activate()),
             BarEvent::Tray(cmd) => return Some(self.handle_tray_command(cmd)),
@@ -3012,6 +3084,7 @@ fn spawn_driver(
     runtime.spawn(async move {
         let mut active: Option<ActiveSession> = None;
         let mut active_sign_in: Option<ActiveSignIn> = None;
+        let mut history = None;
         let mut auth_probe: Option<tokio::task::JoinHandle<()>> =
             Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
         let mut preview: Option<PreviewOverlay> = None;
@@ -3063,6 +3136,10 @@ fn spawn_driver(
             }
 
             tokio::select! {
+                event = history::completed(&mut history) => {
+                    history = None;
+                    emit(&events, &repaint, event);
+                }
                 () = &mut update_timer, if auto_update_enabled => {
                     update_timer
                         .as_mut()
@@ -3151,7 +3228,7 @@ fn spawn_driver(
                             emit(&events, &repaint, BarEvent::WakeError(err));
                         }
                         WakeEvent::Triggered(det) => match det.kind {
-                            WakeKind::Start if active.is_none() => {
+                            WakeKind::Start if active.is_none() && history.is_none() => {
                                 drop_preview(&mut preview).await;
                                 if wake_cfg.chimes {
                                     play_chime(Chime::Wake, base_opts.speaker_device());
@@ -3248,6 +3325,20 @@ fn spawn_driver(
                                 && let Some(w) = &wake
                             {
                                 w.set_phase(WakePhase::Standby);
+                            }
+                        }
+                        BarAction::BrowseMemory(id, delete) => {
+                            if active.is_some() || history.is_some()
+                                || active_sign_in.as_ref().is_some_and(|s| !s.task.is_finished())
+                            {
+                                emit(&events, &repaint, BarEvent::Memory(id, None));
+                            } else {
+                                let accounts = base_opts.accounts.clone();
+                                let sandbox = base_opts.mode == Mode::Sandbox;
+                                let task = tokio::spawn(crate::protocol::browse_task_memory(
+                                    accounts, sandbox, delete,
+                                ));
+                                history = Some((id, task));
                             }
                         }
                         BarAction::BarInput => {
@@ -3982,6 +4073,8 @@ struct BarApp {
     last_bar_input: Option<Instant>,
     #[cfg(windows)]
     windows_drag: windows_drag::WindowsDragController,
+    #[cfg(windows)]
+    windows_region: windows_corners::BarRegion,
 }
 
 impl BarApp {
@@ -4000,6 +4093,8 @@ impl BarApp {
     ) -> Self {
         let palette = Palette::for_theme(opts.bar_theme());
         let mut state = BarState::new(opts);
+        #[cfg(windows)]
+        state.sync_shortcuts();
         #[cfg(target_os = "linux")]
         if state.compositor == Compositor::X11 {
             state.refresh_x11();
@@ -4042,6 +4137,8 @@ impl BarApp {
             last_bar_input: None,
             #[cfg(windows)]
             windows_drag: windows_drag::WindowsDragController::default(),
+            #[cfg(windows)]
+            windows_region: windows_corners::BarRegion::default(),
         }
     }
 
@@ -4063,6 +4160,8 @@ impl BarApp {
 
     fn apply_saved_config(&mut self, ctx: &egui::Context, cfg: &ConfigFile) {
         let action = self.state.apply_saved_config(cfg);
+        #[cfg(windows)]
+        self.state.sync_shortcuts();
         let new_palette = Palette::for_theme(self.state.base_opts.bar_theme());
         if new_palette.dark != self.palette.dark {
             self.palette = new_palette;
@@ -4075,6 +4174,15 @@ impl BarApp {
     fn save_settings_now(&mut self, ctx: &egui::Context) {
         if let Some(cfg) = self.state.settings.save_now() {
             self.apply_saved_config(ctx, &cfg);
+        } else {
+            let cfg = &self.state.base_opts.loaded_config;
+            let settings = &mut self.state.settings;
+            settings
+                .windows_show_hotkey
+                .clone_from(&cfg.windows_show_hotkey);
+            settings
+                .windows_stop_hotkey
+                .clone_from(&cfg.windows_stop_hotkey);
         }
     }
 
@@ -4100,6 +4208,7 @@ impl BarApp {
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.flush_settings(ctx);
+        self.state.history.close();
         self.state.bar_visible = false;
         #[cfg(target_os = "linux")]
         if let Some(placement) = &mut self.hyprland_placement {
@@ -4229,6 +4338,7 @@ impl BarApp {
         });
         if toggle.clicked() {
             if expanded {
+                self.state.history.close();
                 self.flush_settings(ctx);
             }
             self.state.expanded = !expanded;
@@ -4330,6 +4440,7 @@ impl BarApp {
     fn set_pane(&mut self, ctx: &egui::Context, pane: Option<BarPane>) {
         if self.state.pane != pane {
             self.flush_settings(ctx);
+            self.state.history.close();
             self.state.pane = pane;
         }
         ctx.request_repaint();
@@ -5372,6 +5483,16 @@ impl BarApp {
         let mut inject_clicked = false;
         let mut promote_clicked = false;
         let mut save_task_memory = None;
+        if !self.state.base_opts.mode.is_mobile()
+            && self.state.connection == ConnectionState::Disconnected
+            && !self.state.sign_in.is_in_progress()
+        {
+            if self.history_ui(ui) {
+                return;
+            }
+        } else {
+            self.state.history.close();
+        }
 
         Frame::new()
             .fill(p.log_bg)
@@ -6016,6 +6137,37 @@ impl BarApp {
             });
         }
 
+        if is_windows_mode {
+            use crate::config::ActionSpeed;
+            ui.horizontal(|ui| {
+                row_label(ui, p, "Action speed");
+                segmented(ui, p, |ui| {
+                    for (speed, label) in [
+                        (ActionSpeed::Deliberate, "deliberate"),
+                        (ActionSpeed::Balanced, "balanced"),
+                        (ActionSpeed::Fast, "fast"),
+                    ] {
+                        let tint = if s.windows_action_speed == speed {
+                            p.segment_on()
+                        } else {
+                            p.segment_off()
+                        };
+                        if button(ui, label, tint, Lead::None, true, ButtonSpec::SEGMENT)
+                            .on_hover_text(
+                                "Pace of pointer motion, clicks and typing. \
+                                 Applies on the next connection.",
+                            )
+                            .clicked()
+                            && s.windows_action_speed != speed
+                        {
+                            s.windows_action_speed = speed;
+                            *save_immediate = true;
+                        }
+                    }
+                });
+            });
+        }
+
         // FPS + Timeout
         ui.horizontal(|ui| {
             row_label(ui, p, "Capture FPS");
@@ -6264,6 +6416,10 @@ impl BarApp {
             });
         }
 
+        #[cfg(any(windows, test))]
+        if (cfg!(windows) || is_windows_mode) && self.state.shortcuts.editor(ui, p, s) {
+            *save_immediate = true;
+        }
         if cfg!(windows) || is_windows_mode {
             ui.horizontal_wrapped(|ui| {
                 row_label(ui, p, "Windows monitors");
@@ -8194,6 +8350,16 @@ fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> e
             return round_button(ui, p.secondary_tint(), Lead::Spinner, "Cancel")
                 .on_hover_text("Cancel ChatGPT sign-in");
         }
+        if state.history.busy() {
+            return round_button_enabled(
+                ui,
+                p.secondary_tint(),
+                Lead::Spinner,
+                false,
+                "Local history",
+            )
+            .on_disabled_hover_text("Wait for local history before connecting");
+        }
         if state.needs_sign_in() {
             return button(
                 ui,
@@ -8399,8 +8565,17 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
     });
 }
 
+fn panel_radius(expanded: bool) -> u8 {
+    if expanded { PANEL_RADIUS } else { PILL_RADIUS }
+}
+
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Blend the antialiased edge inside the region against the panel stroke.
+        #[cfg(windows)]
+        if self.windows_region.is_applied() {
+            return self.palette.border.to_normalized_gamma_f32();
+        }
         [0.0; 4]
     }
 
@@ -8524,15 +8699,13 @@ impl eframe::App for BarApp {
         }
 
         let expanded = self.state.expanded;
-        // The window is transparent; the rounded panel is the only visible surface.
+        let radius = panel_radius(expanded);
+        #[cfg(windows)]
+        self.windows_region.sync(_frame, &ctx, radius);
         let panel_frame = Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(if expanded {
-                PANEL_RADIUS
-            } else {
-                PILL_RADIUS
-            }))
+            .corner_radius(CornerRadius::same(radius))
             .inner_margin(if expanded {
                 Margin::symmetric(14, 12)
             } else {
@@ -8661,6 +8834,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     );
 
     let relaunch_after_exit: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    #[cfg(windows)]
+    let hotkeys = windows_shortcuts::on_message(event_tx.clone(), repaint.clone());
     let driver = spawn_driver(
         &runtime,
         opts.clone(),
@@ -8701,6 +8876,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         viewport = viewport.with_position(pos);
     }
     let native_options = eframe::NativeOptions {
+        #[cfg(windows)]
+        event_loop_builder: Some(hotkeys),
         viewport,
         ..Default::default()
     };
@@ -8743,7 +8920,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 mark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
-            let app = BarApp::new(
+            #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_mut))]
+            let mut app = BarApp::new(
                 opts,
                 wordmark_light,
                 wordmark_dark,
@@ -8756,10 +8934,17 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 tray,
             );
             #[cfg(target_os = "linux")]
-            let app = BarApp {
-                hyprland_placement: placement,
-                ..app
-            };
+            {
+                app.hyprland_placement = placement;
+            }
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window() {
+                app.windows_region.sync_initial(
+                    window,
+                    cc.egui_ctx.pixels_per_point(),
+                    panel_radius(app.state.expanded),
+                );
+            }
             Ok(Box::new(app))
         }),
     );
@@ -10247,6 +10432,28 @@ mod tests {
         state.apply_saved_config(&saved);
         assert!(state.overlay);
         assert!(state.session_options(None).overlay());
+        Ok(())
+    }
+
+    #[test]
+    fn action_speed_is_independent_of_reasoning_and_capture_rate() -> Result<()> {
+        use crate::config::ActionSpeed;
+        let mut s =
+            SettingsEditor::from_options(&Options::parse_from(["freefall", "--mode", "windows"]));
+        let defaults = s.to_config_file()?;
+        assert!(defaults.windows_action_speed.is_none());
+        for mode in [
+            ActionSpeed::Balanced,
+            ActionSpeed::Deliberate,
+            ActionSpeed::Fast,
+        ] {
+            s.windows_action_speed = mode;
+            let cfg: ConfigFile = toml::from_str(&toml::to_string(&s.to_config_file()?)?)?;
+            assert_eq!(cfg.windows_action_speed.unwrap_or_default(), mode);
+            assert_eq!(cfg.reasoning_effort, defaults.reasoning_effort);
+            assert_eq!(cfg.fps, defaults.fps);
+        }
+        assert!(toml::from_str::<ConfigFile>("windows_action_speed='invalid'").is_err());
         Ok(())
     }
 
@@ -12043,6 +12250,20 @@ mod tests {
                 "expected painted glyph vertices for selected prompt text in {theme} theme"
             );
         }
+    }
+
+    #[test]
+    fn failed_settings_save_restores_shortcut_selectors() {
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let (mut app, _) = test_bar_app(&ctx, opts);
+        app.state.settings.path = None;
+        app.state.settings.windows_stop_hotkey = Some("Ctrl+Alt+S".into());
+        app.state.settings.windows_show_hotkey = Some("Ctrl+Alt+F".into());
+        app.save_settings_now(&ctx);
+        assert!(matches!(app.state.settings.status, SaveStatus::Error(_)));
+        assert!(app.state.settings.windows_stop_hotkey.is_none());
+        assert!(app.state.settings.windows_show_hotkey.is_none());
     }
 
     #[test]

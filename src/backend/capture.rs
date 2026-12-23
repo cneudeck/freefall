@@ -1395,6 +1395,23 @@ impl Monitor {
             .map_or(self.offset, |live| *live.read().unwrap());
         (x.saturating_add(offset.0), y.saturating_add(offset.1))
     }
+
+    /// Inverse of `position`, clamped to the shared screen.
+    #[cfg(any(windows, test))]
+    pub(crate) fn cursor_at(&self, (x, y): (i32, i32)) -> Cursor {
+        let (left, top) = self.position(Cursor { x: 0, y: 0 });
+        let (width, height) = *self.dimensions.read().unwrap();
+        let axis = |value: i32, origin: i32, pixels: u32, extent: u32| {
+            let position = f64::from(value) - f64::from(origin);
+            (position * f64::from(extent) / f64::from(pixels.max(1)))
+                .round()
+                .clamp(0.0, f64::from(extent.saturating_sub(1))) as u32
+        };
+        Cursor {
+            x: axis(x, left, width, self.screen.width),
+            y: axis(y, top, height, self.screen.height),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2426,6 +2443,16 @@ mod tests {
         assert_eq!(monitor.output.as_deref(), Some("DP-2"));
         assert_eq!(monitor.screen.width, 1720);
         assert_eq!(monitor.position(Cursor { x: 550, y: 330 }), (-2340, 540));
+        assert_eq!(monitor.cursor_at((-2340, 540)), Cursor { x: 550, y: 330 });
+        let far = Cursor {
+            x: monitor.screen.width - 1,
+            y: monitor.screen.height - 1,
+        };
+        assert_eq!(
+            monitor.cursor_at((i32::MIN, i32::MIN)),
+            Cursor { x: 0, y: 0 }
+        );
+        assert_eq!(monitor.cursor_at((i32::MAX, i32::MAX)), far);
         Ok(())
     }
 
@@ -2459,7 +2486,9 @@ mod tests {
         };
         let (x, y) = all.position(center(upper));
         assert!((x - 1720).abs() <= 3 && (y + 540).abs() <= 3, "{x},{y}");
+        assert_eq!(all.cursor_at((x, y)), center(upper));
         let (x, y) = all.position(center(lower));
+        assert_eq!(all.cursor_at((x, y)), center(lower));
         assert!((x - 1720).abs() <= 3 && (y - 720).abs() <= 3, "{x},{y}");
 
         let layout = all.describe_layout().context("layout")?;

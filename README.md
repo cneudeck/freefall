@@ -221,11 +221,16 @@ freefall.exe --mode windows --bar
 
 - Opens as a compact transparent capsule pill with the `ff.` mark, an icon-only power button to connect or stop, and an always-visible **Mic** toggle (on by default outside planner mode, with live level bars while listening and click-to-mute). Clicking the prompt widens it; clicking the chevron expands switch toggles, **Test overlay**, **Log**, and **Settings**.
 - **Settings** manages your account (**Settings → Account**) and configures theme, reasoning effort, FPS, timeout, session defaults, context, audio devices, wake-word options, and `@ff` local actions — applying live and auto-saving to `$XDG_CONFIG_HOME/freefall/config.toml` (`%APPDATA%\freefall\config.toml` on Windows).
+- On Windows, **Settings → General → Action speed** sets the pace for the next connection. **Fast** (default) keeps direct pointer moves and the existing drag timing. **Balanced** and **Deliberate** glide the pointer from its current position, space out repeated clicks and type in smaller groups. Set `windows_action_speed` to `"fast"`, `"balanced"` or `"deliberate"` in `config.toml`. Capture FPS and model reasoning effort are independent.
 - **In-bar Sign-in:** If no account is signed in yet, the bar offers a **Sign in** button directly (browser PKCE OAuth with automatic device-code fallback) without needing a terminal or the `codex` CLI.
 - **Hyprland:** On Hyprland Wayland sessions, the bar uses `hyprctl` to float, pin itself across workspaces on the current monitor, clear compositor borders/shadows/blur around its transparent corners, and start near the top center below reserved panels (while preserving drags and resizing cleanly). Your Hyprland config stays unchanged; if `hyprctl` is unavailable, add a rule for class `freefall-bar` (`float`, `pin`, `decorate = false`, `no_shadow`, `no_blur`).
 - **System audio** (Linux and Windows, off by default) shares playback from the default output; stop the session before changing it.
+- On Windows, rest the pointer on a stroke, shape or reply card, then click **×** to dismiss it locally. Where drawings overlap, the topmost one is selected. Only the **×** receives clicks. Use **Clear overlay** for older ink that has been flattened into the background.
 - **Wake** toggles offline hands-free voice triggering (`“hey freefall”` / `“stop freefall”`).
 - Press `Esc` twice while the bar is focused to immediately stop the session, release any held input, and clear the overlay.
+- On Windows, **Settings → General → Global shortcuts** lets you show and focus the bar or stop a session while another app has focus. Both default to **Off**. Stop never starts a session or brings the bar forward.
+  - Use `Ctrl+Alt` or `Ctrl+Shift` with `A`–`Z` or `0`–`9`. For example, set `windows_show_hotkey = "Ctrl+Alt+F"` and `windows_stop_hotkey = "Ctrl+Alt+S"` at the top level of `config.toml`. Omit a setting to turn it off. If both use the same combination, only Stop can use it.
+  - If another app owns a shortcut, choose a different one or release it in the other app and click **Reload** to retry.
 - On X11 the bar starts unpinned. **Settings → General → Keep on top** lasts until exit and appears on window managers advertising `_NET_WM_STATE_ABOVE`. While disconnected, **Save bar defaults** copies the current monitors, Mic, Wake, and Overlay into `config.toml`. Saving Wake on starts the listener on the next launch. Explicit launch flags still take priority.
 - Pass `--bar-theme dark` for dark mode (or switch live in **Settings**).
 
@@ -456,6 +461,8 @@ When enabled, Freefall saves task records locally and sends the snapshot and req
 
 > [!WARNING]
 > Requests and task titles can be stored in plain text. Keep the archive private. It lives under `$XDG_STATE_HOME/freefall/task-memory` (default `~/.local/state/freefall/task-memory`) or `%LOCALAPPDATA%\freefall\task-memory` on Windows. On load, Freefall filters expired items and deletes archives at least 30 days old.
+
+While disconnected, open **Context → Local history** to search the first 256 characters of each plain text preview in the selected account’s desktop or sandbox archive. Reading the archive may refresh your login. Wait for loading or deletion to finish before connecting. **Delete locally** removes one item, or a task and archive entries explicitly linked by task ID. Unlinked items remain until removed separately. No remote data is deleted. Archives with active or queued tasks are read-only. Sealed content is never decoded.
 
 Turning off task memory stops future saves and uploads but keeps the local archive. **Clear on disconnect** clears only the temporary session notes. To delete a local archive, close the session and run the matching command while still signed in. Add `--account NAME` for a named account. This can refresh your login but does not start a Skydive session or delete server data.
 

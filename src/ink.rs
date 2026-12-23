@@ -18,6 +18,8 @@ use tiny_skia::{
 };
 
 mod card;
+#[cfg(any(windows, test))]
+pub(crate) mod dismiss;
 use card::{Card, intersects};
 
 type Point = (f64, f64);
@@ -1275,14 +1277,7 @@ impl Ink {
             .max()
     }
 
-    fn paint_with_time(
-        &self,
-        pixmap: &mut Pixmap,
-        width: i32,
-        height: i32,
-        view: Option<View>,
-        now: Option<Instant>,
-    ) -> Result<()> {
+    fn view_transform(&self, width: i32, height: i32, view: Option<View>) -> (View, Transform) {
         let view = view.unwrap_or(View {
             x: 0.0,
             y: 0.0,
@@ -1293,6 +1288,18 @@ impl Ink {
         let sx = width.max(1) as f32 / view.width.max(f32::EPSILON);
         let sy = height.max(1) as f32 / view.height.max(f32::EPSILON);
         let scale = Transform::from_scale(sx, sy).pre_translate(-view.x, -view.y);
+        (view, scale)
+    }
+
+    fn paint_with_time(
+        &self,
+        pixmap: &mut Pixmap,
+        width: i32,
+        height: i32,
+        view: Option<View>,
+        now: Option<Instant>,
+    ) -> Result<()> {
+        let (view, scale) = self.view_transform(width, height, view);
         for cmd in &self.shapes {
             self.draw_shape(pixmap, scale, cmd)?;
         }

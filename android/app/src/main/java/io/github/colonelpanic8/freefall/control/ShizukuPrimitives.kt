@@ -1,14 +1,13 @@
 package io.github.colonelpanic8.freefall.control
 
 import android.app.UiAutomation
-import android.os.Bundle
 import android.os.SystemClock
 import android.util.Base64
+import android.view.Display
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
-import android.view.accessibility.AccessibilityNodeInfo
 import androidx.annotation.RequiresApi
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
@@ -46,8 +45,6 @@ internal object ShizukuPrimitives {
         fun injectKey(event: KeyEvent): Boolean
 
         fun performGlobal(action: Int): Boolean
-
-        fun replaceFocusedText(text: String): Boolean
     }
 
     private class UiAutomationInjector(
@@ -58,29 +55,21 @@ internal object ShizukuPrimitives {
         override fun injectKey(event: KeyEvent): Boolean = automation.injectInputEvent(event, true)
 
         override fun performGlobal(action: Int): Boolean = automation.performGlobalAction(action)
-
-        override fun replaceFocusedText(text: String): Boolean {
-            val root =
-                automation.rootInActiveWindow
-                    ?: throw Failure("no active window was available", dispatched = false, recoverable = true)
-            val field =
-                root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
-                    ?: throw Failure("no text field is focused", dispatched = false, recoverable = false)
-            val arguments = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
-            return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
-        }
     }
 
     fun run(
         automation: UiAutomation,
         method: String,
         params: JsonObject,
-    ) = run(UiAutomationInjector(automation), method, params)
+    ) = run(UiAutomationInjector(automation), method, params) { text, clear ->
+        automation.editFocusedText(Display.DEFAULT_DISPLAY, text, clear)
+    }
 
     fun run(
         injector: InputInjector,
         method: String,
         params: JsonObject,
+        editFocusedText: (String, Boolean) -> Unit,
     ) {
         when (method) {
             "tap" -> {
@@ -136,9 +125,13 @@ internal object ShizukuPrimitives {
 
             "keyboard/input" -> {
                 input(
-                    injector,
                     String(Base64.decode(params.string("base64_text"), Base64.DEFAULT), Charsets.UTF_8),
                     params.getValue("clear").jsonPrimitive.boolean,
+                    keyEvents = { KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(it.toCharArray()) },
+                    injectKey = { event ->
+                        injector.injectKey(KeyEvent.changeFlags(event, event.flags).apply { source = InputDevice.SOURCE_KEYBOARD })
+                    },
+                    editFocusedText = editFocusedText,
                 )
             }
 
@@ -370,29 +363,25 @@ internal object ShizukuPrimitives {
         }
     }
 
-    private fun input(
-        injector: InputInjector,
+    internal fun <T> input(
         text: String,
         clear: Boolean,
+        keyEvents: (String) -> Array<T>?,
+        injectKey: (T) -> Boolean,
+        editFocusedText: (String, Boolean) -> Unit,
     ) {
-        if (clear) {
-            if (!injector.replaceFocusedText(text)) {
-                throw Failure("the field did not accept new text", dispatched = false, recoverable = false)
-            }
+        val events = if (clear) null else keyEvents(text)
+        if (events == null) {
+            editFocusedText(text, clear)
             return
         }
-        val events =
-            KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(text.toCharArray())
-                ?: throw Failure("these characters cannot be typed", dispatched = false, recoverable = false)
         var sentAny = false
         for (event in events) {
-            val sourced = KeyEvent.changeFlags(event, event.flags).apply { source = InputDevice.SOURCE_KEYBOARD }
             val accepted =
                 try {
-                    injector.injectKey(sourced)
-                } catch (error: Exception) {
-                    if (sentAny) throw Failure("typing was only partly delivered", dispatched = true, recoverable = true)
-                    throw error
+                    injectKey(event)
+                } catch (_: Exception) {
+                    throw Failure("typing may have been partly delivered", dispatched = true)
                 }
             if (!accepted) {
                 val detail = if (sentAny) "typing was only partly delivered" else "typing was not accepted"
