@@ -10,6 +10,7 @@ All notable changes to Freefall are documented in this file.
 
 ### Fixed
 - `--mode android` supports the Home key.
+- `--mode webos` opens the Home screen for the `spotlight` hotkey instead of failing.
 
 ## [0.17.0]
 
