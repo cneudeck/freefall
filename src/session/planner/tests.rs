@@ -478,7 +478,7 @@ async fn continuous_reviews_deliver_a_whole_queue_and_trace_silent_turns() -> Re
         assert_eq!(tools(&first), ["set_plan", "ask_user", "finish_task"]);
         assert_eq!(
             first["tools"][0]["parameters"]["required"],
-            json!(["memory", "text", "queue", "routine"])
+            json!(["memory", "text", "queue"])
         );
         answer.send(plan("Read only")).unwrap();
         let initial = next_event(&mut peer).await?;
@@ -1529,144 +1529,6 @@ async fn only_a_late_blocker_discards_finished_orders() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn going_quiet_resends_the_routine_without_a_review() -> Result<()> {
-    let opts = Options::parse_from([
-        "freefall",
-        "--planner",
-        "--planner-mode",
-        "continuous",
-        "--planner-nudge",
-        "1",
-        "--prompt",
-        "Watch the list",
-    ]);
-    let trace = Trace::default();
-    let mut backend = Backend::open(&opts).await?;
-    let (mut session, events, mut peer) = session::pair(&opts, &trace, &backend.capture);
-    let mut requests = fake_model(&mut session, 3600).await?;
-    let drive = async {
-        incoming(&peer, json!({"type":"session.created"})).await?;
-        let (_, _, answer) = next_review(&mut peer, &mut requests).await?;
-        answer
-            .send(tool_response(
-                "set_plan",
-                json!({
-                    "memory":"", "text":"Read only", "queue":["Open the list"],
-                    "routine":["Clear finished rows", "Check for new rows"]
-                }),
-            ))
-            .unwrap();
-        let orders = next_event(&mut peer).await?;
-        let orders_text = orders["text"].as_str().unwrap();
-        assert!(orders_text.contains("Queue: 1. Open the list Routine"));
-        assert!(orders_text.ends_with("1. Clear finished rows 2. Check for new rows"));
-        accept(&peer, &orders).await?;
-
-        let nudge = next_event(&mut peer).await?;
-        let text = nudge["text"].as_str().unwrap();
-        assert!(
-            text.starts_with("[Planner] Directive: Read only You stopped acting."),
-            "{text}"
-        );
-        assert!(!text.contains("Open the list"), "{text}");
-        assert!(text.ends_with("1. Clear finished rows 2. Check for new rows"));
-        accept(&peer, &nudge).await?;
-        assert!(requests.try_recv().is_err());
-
-        // The reminder must not disturb the directive that owns the input gate.
-        incoming(
-            &peer,
-            json!({"type":"computer.commands","updates":[
-                {"op":"ready","command_id":"resumed","command":{"type":"computer.click","x":320,"y":340}}
-            ]}),
-        )
-        .await?;
-        let result = next_event(&mut peer).await?;
-        assert_eq!(result["results"][0]["status"], "succeeded");
-        peer.incoming.send(json!({"kind":"dc_closed"})).await
-    };
-    timeout(Duration::from_secs(10), async {
-        tokio::try_join!(session.run(&mut backend, events), drive)
-    })
-    .await??;
-    Ok(())
-}
-
-#[tokio::test]
-async fn reminders_need_repeatable_work_and_an_active_directive() -> Result<()> {
-    let opts = Options::parse_from([
-        "freefall",
-        "--planner",
-        "--planner-mode",
-        "continuous",
-        "--prompt",
-        "Test",
-    ]);
-    let trace = Trace::default();
-    let backend = Backend::open(&opts).await?;
-    let (session, _events, mut peer) = session::pair(&opts, &trace, &backend.capture);
-    let planner = session.planner.as_ref().unwrap();
-    let send = |name: &str, args: Value| -> Result<Option<Value>> {
-        let call = codex::decode(tool_response(name, args).as_bytes())?;
-        Ok(planner.apply(call, 0, 0)?.event)
-    };
-    let receive = |event: Value| planner.accepted(event["event_id"].as_str().unwrap());
-    let nudge = || {
-        let mut state = planner.state.lock().unwrap();
-        let task = state.task.as_mut().unwrap();
-        task.progress.quiet_for(Duration::from_secs(5));
-        state.nudge().map(|(text, _)| text)
-    };
-
-    let plan = json!({"memory":"", "text":"Inspect", "queue":["Read A"], "routine":[]});
-    assert!(receive(send("set_plan", plan)?.unwrap()));
-    assert_eq!(nudge(), None);
-
-    let update = json!({"memory":"", "queue":["Read A"], "routine":["Refresh"]});
-    let event = send("update_queue", update)?.expect("A new routine is not a duplicate");
-    assert_eq!(nudge(), None, "Orders in transit are not a stall");
-    assert!(receive(event));
-    assert!(nudge().unwrap().ends_with("1. Refresh"));
-
-    // Omitting the routine keeps it.
-    let update = json!({"memory":"", "queue":["Read B"], "routine":[]});
-    assert!(receive(send("update_queue", update)?.unwrap()));
-    assert!(nudge().unwrap().ends_with("1. Refresh"));
-
-    // Skydive cannot resume while the user has desktop actions paused.
-    session.freshness.record_delivery(0);
-    for paused in [true, false] {
-        session.actions.send_modify(|a| {
-            a.set_paused(paused);
-        });
-        {
-            let mut state = planner.state.lock().unwrap();
-            let task = state.task.as_mut().unwrap();
-            task.progress.quiet_for(Duration::from_secs(60));
-        }
-        let _ = timeout(QUIET_TICK / 2, planner.keep_moving(&session)).await;
-        assert_eq!(peer.outgoing.try_recv().is_err(), paused);
-    }
-
-    planner.state.lock().unwrap().config.nudge_seconds = 0;
-    assert_eq!(nudge(), None);
-    planner.state.lock().unwrap().config.nudge_seconds = 2;
-    planner.confirmation_started();
-    assert_eq!(nudge(), None);
-    planner.confirmation_finished(true);
-    assert!(planner.revise(|s| s.paused = true));
-    assert_eq!(nudge(), None);
-    assert!(
-        send(
-            "message_skydive",
-            json!({"memory":"", "text":"Hi", "routine":["x"]})
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
 #[test]
 fn work_drying_up_brings_the_next_review_forward() {
     let last = Instant::now() - Duration::from_secs(10);
@@ -1679,8 +1541,8 @@ fn work_drying_up_brings_the_next_review_forward() {
         task: Some(Task::default()),
         ..Default::default()
     };
-    let routine = last + Duration::from_secs(60);
-    assert_eq!(state.review_at(last), routine);
+    let scheduled = last + Duration::from_secs(60);
+    assert_eq!(state.review_at(last), scheduled);
     let progress = &mut state.task.as_mut().unwrap().progress;
     progress.quiet_for(Duration::from_secs(4));
     let quiet = progress.quiet_from().unwrap();
@@ -1691,8 +1553,11 @@ fn work_drying_up_brings_the_next_review_forward() {
     // Never more often than the shortest interval.
     let recent = Instant::now() - Duration::from_millis(4500);
     assert_eq!(state.review_at(recent), recent + Duration::from_secs(5));
+    state.config.review_on_report = false;
+    assert_eq!(state.review_at(last), scheduled);
+    state.config.review_on_report = true;
     state.config.mode = PlannerMode::Step;
-    assert_eq!(state.review_at(last), routine);
+    assert_eq!(state.review_at(last), scheduled);
 }
 
 /// Ages depend on scheduling, so exact comparisons leave them out.

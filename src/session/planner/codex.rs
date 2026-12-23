@@ -50,17 +50,11 @@ Review the screen and reports. When circumstances change or the queue runs out, 
 to replace remaining work without interrupting a gesture. If an item is blocked, decide the next \
 move yourself. Otherwise wait while progressing. If input_idle_seconds reaches 5 and work is \
 actionable, refresh the queue, starting with the next action. Skip work that may already be done. \
-Skydive stops acting whenever it runs out of work. Put upkeep that is worth repeating indefinitely \
-in routine, most valuable first. Skydive loops it whenever queue items are done or waiting, and is \
-reminded of it automatically when it goes quiet. Every routine item must be safe to repeat at any \
-time without checking with you. Never put one-off or irreversible work there. Leave it empty when \
-nothing qualifies. Keep the queue to what is new and do not restate routine items in it. Revise the \
-routine when the phase changes. \
+Skydive stops acting whenever it runs out of work. \
 Messages clarify only. Use set_plan again only to interrupt and replace the standing orders.";
 
 const MAX_QUEUE: usize = 6;
 const MAX_ITEM: usize = 240;
-const MAX_ROUTINE: usize = 5;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -123,17 +117,10 @@ impl Tool {
                 "type":"array", "items":{"type":"string"},
                 "description":format!("1 to {MAX_QUEUE} short-term orders in priority order. Give the action, target and observable checkpoint in at most {MAX_ITEM} characters each.")
             });
-            let empty = if self == Self::SetPlan {
-                "Empty when nothing is safe to repeat."
-            } else {
-                "Empty keeps the current routine."
-            };
-            parameters["properties"]["routine"] = json!({
-                "type":"array", "items":{"type":"string"},
-                "description":format!("Up to {MAX_ROUTINE} repeatable upkeep items Skydive loops between and after queue items, at most {MAX_ITEM} characters each. {empty}")
-            });
-            let required = parameters["required"].as_array_mut().unwrap();
-            required.extend([json!("queue"), json!("routine")]);
+            parameters["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("queue"));
         }
         json!({"type":"function","name":self,"description":description,"strict":true,"parameters":parameters})
     }
@@ -146,8 +133,6 @@ struct Arguments {
     #[serde(default)]
     text: String,
     queue: Option<Vec<String>>,
-    #[serde(default)]
-    routine: Vec<String>,
 }
 
 pub(super) struct Call {
@@ -155,7 +140,6 @@ pub(super) struct Call {
     pub memory: String,
     pub text: String,
     pub queue: Vec<String>,
-    pub routine: Vec<String>,
     items: Vec<Value>,
 }
 
@@ -219,29 +203,11 @@ impl Call {
                 );
             }
         }
-        let mut routine = args.routine;
-        ensure!(
-            routine.is_empty() || tool.has_queue(),
-            "Unexpected planner routine"
-        );
-        ensure!(
-            routine.len() <= MAX_ROUTINE,
-            "Invalid planner routine length"
-        );
-        for item in &mut routine {
-            *item = item.trim().to_owned();
-            ensure!(
-                valid_line(item, MAX_ITEM),
-                "Invalid planner routine item (len={}, max={MAX_ITEM})",
-                item.chars().count()
-            );
-        }
         Ok(Self {
             tool,
             memory: args.memory,
             text,
             queue,
-            routine,
             items,
         })
     }
@@ -270,7 +236,7 @@ fn instructions(config: &PlannerConfig) -> String {
             shell and configured tools. Use them when useful within the user's task and permissions, \
             especially to resolve a blocker. Avoid repeating prior research. Leave screen input to Skydive. \
             Return one structured decision. Use empty text for wait_for_update and update_queue, \
-            and an empty queue and routine except for set_plan and update_queue.");
+            and an empty queue except for set_plan and update_queue.");
     }
     if !config.instructions.trim().is_empty() {
         instructions.push_str(

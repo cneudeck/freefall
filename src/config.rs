@@ -27,7 +27,6 @@ pub const DEFAULT_FPS: f64 = 10.0;
 pub const DEFAULT_MIC: bool = true;
 pub const DEFAULT_AUTO_UPDATE: bool = true;
 pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
-const MAX_PLANNER_NUDGE: u64 = 60;
 
 /// How quickly the Windows backend performs pointer, click and typing commands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -71,8 +70,6 @@ pub struct PlannerConfig {
     pub model: String,
     pub interval_seconds: u64,
     pub review_on_report: bool,
-    /// Seconds without operator activity before a local reminder. 0 disables it.
-    pub nudge_seconds: u64,
     pub use_audio_settings: bool,
     pub reasoning_effort: String,
     /// `fast` (sent as `priority`) or another Codex service tier; empty uses the default.
@@ -93,7 +90,6 @@ impl Default for PlannerConfig {
             model: "gpt-6.3-astra".into(),
             interval_seconds: 15,
             review_on_report: true,
-            nudge_seconds: 2,
             use_audio_settings: false,
             reasoning_effort: "low".into(),
             service_tier: String::new(),
@@ -140,10 +136,6 @@ impl PlannerConfig {
         ensure!(
             self.service_tier.is_empty() || is_identifier(&self.service_tier),
             "Use a planner service_tier such as fast, or leave it empty"
-        );
-        ensure!(
-            self.nudge_seconds <= MAX_PLANNER_NUDGE,
-            "Use planner nudge_seconds between 0 (off) and {MAX_PLANNER_NUDGE}"
         );
         Self::validate_interval(self.interval_seconds)
     }

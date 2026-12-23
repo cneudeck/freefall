@@ -27,7 +27,6 @@ def transcript(lines: Iterable[str], reviews: bool) -> Iterator[str]:
     origin = None
     sent = {}
     ink = {}
-    nudges = set()
     for line in lines:
         row = json.loads(line)
         now, event = row["ts"], row["event"]
@@ -39,14 +38,9 @@ def transcript(lines: Iterable[str], reviews: bool) -> Iterator[str]:
             continue
         kind = event.get("type")
         stamp = f"{now - origin:7.2f}s"
-        if kind == "planner.nudge":
-            nudges.add(event["sent_event_id"])
-        elif kind == "input.text.append" and row["dir"] == "out":
+        if kind == "input.text.append" and row["dir"] == "out":
             text = event["text"]
-            if event["event_id"] in nudges:
-                if reviews:
-                    yield f"{stamp}  Nudge    Skydive went quiet"
-            elif text.startswith("[Planner] "):
+            if text.startswith("[Planner] "):
                 sent[event["event_id"]] = now
                 yield f"{stamp}  Parent   {text.removeprefix('[Planner] ')}"
         elif kind == "input.accepted":
@@ -112,7 +106,6 @@ def summaries(lines: Iterable[str]) -> Iterator[str]:
                 "input_apm": round(len(times) * 60 / seconds, 2) if seconds else None,
                 "longest_gap_seconds": round(max(gaps), 3),
                 "idle_percent": round(100 * idle / seconds, 1) if seconds else None,
-                "nudges": len(nudges),
                 "reviews": len(reviews),
                 "review_p50_seconds": percentile(review_durs, 0.5),
                 "review_p90_seconds": percentile(review_durs, 0.9),
@@ -142,7 +135,6 @@ def summaries(lines: Iterable[str]) -> Iterator[str]:
             discarded_by_reason: dict[str, int] = {}
             sent, accepted = set(), set()
             sent_times = []
-            nudges = set()
         if start is None:
             continue
         end = now
@@ -177,13 +169,7 @@ def summaries(lines: Iterable[str]) -> Iterator[str]:
                 discarded += 1
                 reason = event.get("discarded_reason") or "unspecified"
                 discarded_by_reason[reason] = discarded_by_reason.get(reason, 0) + 1
-        elif kind == "planner.nudge":
-            nudges.add(event["sent_event_id"])
-        elif (
-            kind == "input.text.append"
-            and event["text"].startswith("[Planner] ")
-            and event["event_id"] not in nudges
-        ):
+        elif kind == "input.text.append" and event["text"].startswith("[Planner] "):
             sent.add(event["event_id"])
             sent_times.append(now)
         elif kind == "input.accepted" and event["client_event_id"] in sent:

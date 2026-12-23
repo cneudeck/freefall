@@ -500,9 +500,6 @@ pub struct Options {
     /// Allow Skydive reports to bring the next review forward to 5 seconds (default: true).
     #[arg(long, help_heading = "Advanced planning", value_name = "BOOL")]
     planner_review_on_report: Option<bool>,
-    /// In continuous mode, remind Skydive of its routine after this many quiet seconds (0 disables, default: 2).
-    #[arg(long, help_heading = "Advanced planning", value_name = "SECONDS")]
-    planner_nudge: Option<u64>,
     /// Persistent instructions included with every parent turn, separate from Skydive's context.
     #[arg(
         long,
@@ -561,9 +558,6 @@ impl Options {
         }
         if let Some(enabled) = self.planner_review_on_report {
             config.review_on_report = enabled;
-        }
-        if let Some(seconds) = self.planner_nudge {
-            config.nudge_seconds = seconds;
         }
         if let Some(instructions) = &self.planner_instructions {
             config.instructions.clone_from(instructions);
@@ -931,7 +925,6 @@ impl Options {
                 self.planner_review_on_report.is_some(),
                 "--planner-review-on-report",
             ),
-            (self.planner_nudge.is_some(), "--planner-nudge"),
             (
                 self.planner_instructions.is_some(),
                 "--planner-instructions",

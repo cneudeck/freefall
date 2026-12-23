@@ -23,6 +23,7 @@ use task::{Dispatch, Task};
 
 const HOLD: &str = "[Planner] Hold. Stop work, release held inputs and wait for a new directive.";
 const MAX_CONTINUOUS_REVIEW_FAILURES: u32 = 3;
+const QUIET_GRACE: Duration = Duration::from_secs(2);
 const QUIET_TICK: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
@@ -52,60 +53,30 @@ impl State {
             seconds = seconds.min(*PLANNER_INTERVAL.start());
         }
         let next = last + Duration::from_secs(seconds);
-        // Work that dries up after the last look needs new orders before the next routine review.
+        // Work that dries up after the last look needs new orders before the next scheduled review.
         match self.quiet_from() {
             Some(quiet) if quiet > last => {
                 let earliest = last + Duration::from_secs(*PLANNER_INTERVAL.start());
-                let quiet = quiet + Duration::from_secs(self.config.nudge_seconds);
-                next.min(quiet.max(earliest))
+                next.min((quiet + QUIET_GRACE).max(earliest))
             }
             _ => next,
         }
     }
 
     fn quiet_from(&self) -> Option<Instant> {
-        if self.config.mode == PlannerMode::Step || self.config.nudge_seconds == 0 {
+        if self.config.mode == PlannerMode::Step || !self.config.review_on_report {
             return None;
         }
         self.task.as_ref()?.progress.quiet_from()
     }
 
-    /// Orders that are safe to resend without asking the parent.
-    fn nudge(&mut self) -> Option<(String, u32)> {
-        self.active_directive()?;
-        let seconds = self.config.nudge_seconds;
-        let task = self.task.as_mut()?;
-        if self.config.mode != PlannerMode::Continuous
-            || task.routine.is_empty()
-            || !task.queue.as_ref()?.accepted
-            || !task.progress.nudge_due(seconds)
-        {
-            return None;
-        }
-        // Skydive only acts under a directive and may no longer have the original in its context.
-        let text = format!(
-            "Directive: {} You stopped acting. Resume now without replying. Finish any queue item \
-             you still have, then loop the routine: {}",
-            task.directive.as_ref()?.text,
-            numbered(&task.routine)
-        );
-        Some((text, task.progress.nudged()))
-    }
-
     fn review_summary(&self) -> String {
         let seconds = self.config.interval_seconds;
-        let mut summary = if self.config.review_on_report && seconds > *PLANNER_INTERVAL.start() {
+        if self.config.review_on_report && seconds > *PLANNER_INTERVAL.start() {
             format!("Reviews every {seconds}s, as early as 5s on reports.")
         } else {
             format!("Reviews every {seconds}s. Reports wait for the next review.")
-        };
-        if self.config.mode != PlannerMode::Step && self.config.nudge_seconds != 0 {
-            summary.push_str(&format!(
-                " Skydive is reminded to continue after {}s without activity.",
-                self.config.nudge_seconds
-            ));
         }
-        summary
     }
 
     fn active(&self) -> bool {
@@ -327,35 +298,6 @@ impl Planner {
 
     pub(super) async fn run(&self, session: &Session<'_>) -> Result<()> {
         session.ready.subscribe().wait_for(|ready| *ready).await?;
-        tokio::select! {
-            result = self.reviews(session) => result,
-            result = self.keep_moving(session) => result,
-        }
-    }
-
-    // Skydive's turn ends when it runs out of work and only a message starts another. Resending
-    // the standing work locally avoids losing a planner round trip every time that happens.
-    async fn keep_moving(&self, session: &Session<'_>) -> Result<()> {
-        let mut tick = tokio::time::interval(QUIET_TICK);
-        loop {
-            tick.tick().await;
-            if session.freshness.fresh_epoch().is_none() || session.actions.borrow().paused {
-                continue;
-            }
-            let permit = session.outgoing.reserve().await.context("Peer closed")?;
-            let Some((text, attempt)) = self.state.lock().unwrap().nudge() else {
-                continue;
-            };
-            let event = protocol::text_event(&format!("[Planner] {}", marker_text(&text)));
-            session.trace.record(
-                "planner",
-                &json!({"type":"planner.nudge","attempt":attempt,"sent_event_id":event["event_id"]}),
-            );
-            session.send_event(permit, event);
-        }
-    }
-
-    async fn reviews(&self, session: &Session<'_>) -> Result<()> {
         {
             let state = self.state.lock().unwrap();
             session.planner_log(&format!(
@@ -506,7 +448,7 @@ impl Planner {
             "reasoning_effort":config.reasoning_effort,
             "service_tier":config.request_service_tier(),
             "elapsed_ms":started.elapsed().as_millis(), "memory":call.memory,
-            "text":call.text, "queue":call.queue, "routine":call.routine,
+            "text":call.text, "queue":call.queue,
             "directive_number":context["task"]["progress"]["directive_number"],
             "input_idle_seconds":context["input_idle_seconds"],
         });
@@ -584,15 +526,6 @@ impl Planner {
     }
 }
 
-fn numbered(items: &[String]) -> String {
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| format!("{}. {item}", i + 1))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[derive(Default)]
 struct Outcome {
     event: Option<serde_json::Value>,
@@ -613,40 +546,29 @@ impl Outcome {
                 .as_ref()
                 .is_some_and(|d| d.accepted && d.text == text)
         };
-        let queue = numbered(&call.queue);
-        // An update without a routine keeps the current one. A new plan starts over.
-        let routine = if call.routine.is_empty() && call.tool == Tool::UpdateQueue {
-            task.routine.clone()
-        } else {
-            call.routine.clone()
-        };
-        let orders = if routine.is_empty() {
-            format!("Queue: {queue}")
-        } else {
-            format!(
-                "Queue: {queue} Routine (loop whenever the queue is done or waiting): {}",
-                numbered(&routine)
-            )
-        };
+        let queue = call
+            .queue
+            .iter()
+            .enumerate()
+            .map(|(i, item)| format!("{}. {item}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
         let duplicate = "Already accepted. No duplicate sent.";
         let message = match call.tool {
             Tool::SetDirective | Tool::SetPlan => {
                 let plan = call.tool == Tool::SetPlan;
-                let expected = if plan {
-                    PlannerMode::Continuous
-                } else {
-                    PlannerMode::Step
-                };
-                ensure!(mode == expected, "Wrong directive for planner mode");
-                if accepted(&task.directive, &call.text)
-                    && (!plan || (accepted(&task.queue, &queue) && routine == task.routine))
+                ensure!(
+                    plan == (mode == PlannerMode::Continuous),
+                    "Wrong directive for planner mode"
+                );
+                if accepted(&task.directive, &call.text) && (!plan || accepted(&task.queue, &queue))
                 {
                     self.discarded_reason = Some("duplicate");
                     return Ok(duplicate);
                 }
                 let mut message = format!("Directive: {}", call.text);
                 if plan {
-                    message.push_str(&format!(" {orders}"));
+                    message.push_str(&format!(" Queue: {queue}"));
                 }
                 message
             }
@@ -656,11 +578,11 @@ impl Outcome {
                         && task.directive.as_ref().is_some_and(|d| d.accepted),
                     "Cannot update the queue without accepted standing orders"
                 );
-                if accepted(&task.queue, &queue) && routine == task.routine {
+                if accepted(&task.queue, &queue) {
                     self.discarded_reason = Some("duplicate");
                     return Ok(duplicate);
                 }
-                orders
+                format!("Queue: {queue}")
             }
             Tool::MessageSkydive => {
                 ensure!(
@@ -691,7 +613,6 @@ impl Outcome {
         // Only the directive owns the input gate. A new queue keeps its ID stable.
         if !queue.is_empty() {
             task.queue = Some(Dispatch::new(&event, queue));
-            task.routine = routine;
             task.progress.queue_number += 1;
             task.last_message = None;
         }

@@ -5,7 +5,7 @@ All notable changes to Freefall are documented in this file.
 ## [Unreleased]
 
 ### Added
-- Planner: **Continuous** mode (`--planner-mode continuous`) gives Skydive a short queue of orders and updates it without interrupting work in progress. The parent can add a routine of repeatable work, and Freefall reminds Skydive of it after two quiet seconds (`--planner-nudge` or `nudge_seconds`, 0 turns it off).
+- Planner: **Continuous** mode (`--planner-mode continuous`) gives Skydive a short queue of orders and updates it without interrupting work in progress. If Skydive runs out of work, the next review comes early.
 - Planner: `--planner-prepare` researches a goal with the local Codex CLI and prints a brief to pass to `--planner-brief`. **Full access** (`--planner-tools full`) lets the parent use live search, the shell and configured tools during a session.
 - `scripts/planner-trace.py` shows the exchange between the parent and Skydive from a `--trace` file and summarizes activity with `--stats`.
 

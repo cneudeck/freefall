@@ -236,13 +236,12 @@ fn decision_schema(tools: &[Tool]) -> Value {
         .join("\n");
     json!({
         "type":"object", "additionalProperties":false,
-        "required":["tool","memory","text","queue","routine"],
+        "required":["tool","memory","text","queue"],
         "properties":{
             "tool":{"type":"string","enum":tools,"description":descriptions},
             "memory":{"type":"string","description":"Factual task brief, at most 1600 characters."},
             "text":{"type":"string","description":"A single line of at most 480 characters. Empty for wait_for_update and update_queue."},
-            "queue":{"type":"array","items":{"type":"string"},"description":format!("For set_plan or update_queue give 1 to {MAX_QUEUE} short-term orders with an action, target and visible checkpoint, each a single line up to {MAX_ITEM} characters. Otherwise empty.")},
-            "routine":{"type":"array","items":{"type":"string"},"description":format!("For set_plan or update_queue give up to {MAX_ROUTINE} repeatable upkeep items Skydive loops between and after queue items, each a single line up to {MAX_ITEM} characters. For update_queue, empty keeps the current routine. Otherwise empty.")}
+            "queue":{"type":"array","items":{"type":"string"},"description":format!("For set_plan or update_queue give 1 to {MAX_QUEUE} short-term orders with an action, target and visible checkpoint, each a single line up to {MAX_ITEM} characters. Otherwise empty.")}
         }
     })
 }
@@ -256,22 +255,18 @@ fn decision(text: &str, tools: &[Tool]) -> Result<Call> {
         text: String,
         #[serde(default)]
         queue: Vec<String>,
-        #[serde(default)]
-        routine: Vec<String>,
     }
     let Decision {
         tool,
         memory,
         text,
         queue,
-        routine,
     } = serde_json::from_str(text).context("Invalid planner decision")?;
     ensure!(tools.contains(&tool), "Unavailable planner decision");
     let args = Arguments {
         memory,
         text,
         queue: (!queue.is_empty()).then_some(queue),
-        routine,
     };
     Call::validated(tool, args, vec![])
 }

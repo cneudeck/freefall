@@ -6,8 +6,6 @@ use tokio::time::Instant;
 
 use crate::session::{PlannerActivity, PlannerMessage, PlannerReport};
 
-const MAX_NUDGES: u32 = 4;
-
 fn age<S: Serializer>(since: &Instant, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_u64(since.elapsed().as_secs())
 }
@@ -41,8 +39,6 @@ pub(super) struct Task {
     pub directive: Option<Dispatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<Dispatch>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub routine: Vec<String>,
     pub last_message: Option<Dispatch>,
     pub waiting_for_user: Option<String>,
     pub progress: Progress,
@@ -111,7 +107,6 @@ impl Task {
         }
         if changed {
             self.progress.stir();
-            self.progress.nudges = 0;
         }
         changed
     }
@@ -119,7 +114,6 @@ impl Task {
     pub fn hold(&mut self) -> bool {
         self.progress.idle_from = None;
         self.progress.quiet_from = None;
-        self.routine.clear();
         self.last_message = None;
         self.queue = None;
         self.directive.take().is_some()
@@ -151,8 +145,6 @@ pub(super) struct Progress {
     /// Last sign of work of any kind. Unlike `idle_from`, movement and reports count.
     #[serde(skip)]
     quiet_from: Option<Instant>,
-    #[serde(skip)]
-    nudges: u32,
 }
 
 #[derive(Serialize)]
@@ -214,20 +206,6 @@ impl Progress {
 
     fn stir(&mut self) {
         self.quiet_from = Some(Instant::now());
-    }
-
-    /// Unanswered reminders back off and then stop, leaving recovery to the parent.
-    pub fn nudge_due(&self, seconds: u64) -> bool {
-        seconds != 0
-            && self.nudges < MAX_NUDGES
-            && self
-                .quiet_from
-                .is_some_and(|t| t.elapsed().as_secs_f64() >= (seconds << self.nudges) as f64)
-    }
-
-    pub fn nudged(&mut self) -> u32 {
-        self.nudges += 1;
-        self.nudges
     }
 
     #[cfg(test)]
@@ -292,7 +270,6 @@ impl Progress {
                     | "computer.text"
             ) {
                 self.idle_from = Some(Instant::now());
-                self.nudges = 0;
             }
         } else {
             self.failed += 1;
@@ -354,30 +331,6 @@ fn waits_reports_and_failed_actions_do_not_mask_idle_time() {
     assert!(task.progress.idle_from.unwrap() > idle);
     task.hold();
     assert_eq!(task.progress.input_idle_seconds(), None);
-}
-
-#[test]
-fn unanswered_reminders_back_off_until_input_resumes() {
-    let quiet = |p: &mut Progress, s| p.quiet_for(std::time::Duration::from_secs(s));
-    let mut progress = Progress::default();
-    assert!(!progress.nudge_due(2));
-    quiet(&mut progress, 3);
-    assert!(progress.nudge_due(2) && !progress.nudge_due(0));
-    progress.nudged();
-    assert!(!progress.nudge_due(2));
-    quiet(&mut progress, 5);
-    assert!(progress.nudge_due(2));
-    for _ in 1..MAX_NUDGES {
-        progress.nudged();
-    }
-    quiet(&mut progress, 3600);
-    assert!(!progress.nudge_due(2));
-    // Polling is not work.
-    progress.command("computer.sleep", true, None);
-    assert!(!progress.nudge_due(2));
-    progress.command("computer.click", true, None);
-    quiet(&mut progress, 3);
-    assert!(progress.nudge_due(2));
 }
 
 #[test]
