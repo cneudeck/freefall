@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.16.0" date="2026-12-23">
+      <description>
+        <p>Shows your Skydive usage, adds local task history, a clearer control bar and Android custom instructions, gives Windows users more control over desktop actions, and fixes multi-monitor and typing problems on Hyprland and KDE.</p>
+      </description>
+    </release>
     <release version="0.15.0" date="2026-12-21">
       <description>
         <p>Adds an experimental iPhone mode and opt-in task memory, restyles the control bar, pins it across GNOME workspaces, and keeps sessions alive through short screen capture stalls.</p>

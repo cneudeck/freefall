@@ -1,0 +1,3 @@
+* Added: Android: **Settings → Custom instructions** saves standing instructions, such as app workflows, preferences or a reply language, and sends them to Skydive with every screen-sharing, virtual display and voice assistant session.
+* Added: Android: Shizuku text input accepts Chinese, emoji and other Unicode text, and can replace existing text on the main screen and on virtual displays. It leaves the clipboard and keyboard settings alone.
+* ...see CHANGELOG.md for the rest.

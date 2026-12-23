@@ -2,20 +2,32 @@
 
 All notable changes to Freefall are documented in this file.
 
-## [Unreleased]
+## [0.16.0]
 
 ### Added
 - Android: **Settings → Custom instructions** saves standing instructions, such as app workflows, preferences or a reply language, and sends them to Skydive with every screen-sharing, virtual display and voice assistant session.
+- Android: Shizuku text input accepts Chinese, emoji and other Unicode text, and can replace existing text on the main screen and on virtual displays. It leaves the clipboard and keyboard settings alone.
+- **Settings → Account → Refresh** shows the Skydive allowance for the current profile, and **Check all profiles** compares every saved profile. **Usage reminders** (`usage_reminders`, off by default) show a notice at 50%, 80%, 95% and 100%.
+- **Context → Local history** searches and deletes local task memory records while disconnected.
+- Windows: **Pause actions** in the expanded bar stops desktop actions without disconnecting.
 - Windows: **Settings → General → Local input** (`windows_input_grace_ms`, off by default) pauses desktop actions while you use the mouse or keyboard. Freefall releases held inputs, skips waiting actions and shows the pause in the bar.
+- Windows: optional global shortcuts show the bar or stop a session while another app has focus (`windows_show_hotkey`, `windows_stop_hotkey`).
+- Windows: **Settings → General → Action speed** (`windows_action_speed`) slows pointer movement, repeated clicks and typing so they are easier to follow.
+- Windows: rest the pointer on a drawing or reply card and click **×** to dismiss only that one.
 
 ### Changed
-- The collapsed control bar keeps its width while you type. It still widens for confirmations, planner questions and sign-in.
 - The control bar uses the Inter font and play and stop icons. The expanded panel labels **Connect** and **Stop**, shows the session status beside the logo and adds icons to the Context, Planner, Log and Settings tabs.
+- The collapsed control bar keeps its width while you type. It still widens for confirmations, planner questions and sign-in.
+- On Hyprland, the control bar floats and stays pinned across workspaces without changes to your Hyprland config.
 
 ### Fixed
 - On Wayland, the control bar no longer opens cropped or expands to a blank panel when the compositor drops a resize.
 - The Windows control bar no longer shows black wedges outside its rounded corners when collapsed or expanded.
+- Opening or closing the expanded bar keeps the text cursor, selection and undo history in the prompt.
 - Sharing the full workspace on KDE Plasma with several monitors no longer sends every pointer move and click to one monitor. `libei` input now follows the monitor layout. When it cannot tell where the shared area is, such as a KDE rectangular region across several monitors, `--portal-input auto` uses RemoteDesktop D-Bus input instead.
+- On Hyprland with `--monitors all`, a monitor that is asleep no longer stalls capture or ends the session. It appears black until it wakes.
+- On Hyprland, typed text no longer arrives garbled in XWayland and Chromium apps, erasing at the edge of the screen no longer stops the overlay, and the offline overlay test uses the saved monitor selection.
+- Reaching the Skydive usage limit is reported right away instead of as a startup timeout.
 
 ## [0.15.0]
 
