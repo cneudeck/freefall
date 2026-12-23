@@ -985,6 +985,9 @@ impl Session<'_> {
                         marker_text(&raw.chars().take(500).collect::<String>())
                     );
                     let command = match kind {
+                        "error" if !*self.ready.borrow() => {
+                            bail!("{}", protocol::startup_error(&event["error"]));
+                        }
                         "session.created" => {
                             self.ready.send_replace(true);
                             self.notify(SessionEvent::State(ConnectionState::Connected));
@@ -4159,6 +4162,76 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn startup_reports_skydive_rejections_before_timeout() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        for (error, expected) in [
+            (
+                json!({
+                    "type": "rate_limit_error",
+                    "code": "rate_limit_exceeded",
+                    "message": "You have reached your usage limit."
+                }),
+                "Skydive: You have reached your usage limit. (rate_limit_exceeded)",
+            ),
+            (
+                json!({
+                    "code": "invalid_session",
+                    "message": "Unsupported field in session.computer.",
+                    "param": "session.computer.speed"
+                }),
+                "Skydive: Unsupported field in session.computer. (invalid_session, session.computer.speed)",
+            ),
+            (
+                json!({"message":"Try again later."}),
+                "Skydive: Try again later.",
+            ),
+            (
+                json!({"code":"rate_limit_exceeded", "message":"  \n"}),
+                "Skydive rejected the session (rate_limit_exceeded)",
+            ),
+            (Value::Null, "Skydive rejected the session"),
+        ] {
+            let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+            receive(&peer, json!({"type":"error", "error":error})).await?;
+            let err = timeout(Duration::from_secs(1), session.run(&mut backend, events))
+                .await?
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            assert!(!*peer.ready.borrow());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn error_after_session_created_keeps_receiving_events() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let backend = Backend::open(&opts).await?;
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        receive(&peer, json!({"type":"session.created"})).await?;
+        receive(
+            &peer,
+            json!({"type":"error","error":{"code":"rate_limit_exceeded"}}),
+        )
+        .await?;
+        receive(
+            &peer,
+            json!({"type":"computer.label.updated","text":"Still connected"}),
+        )
+        .await?;
+        peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+
+        let (commands, mut queue) = mpsc::channel(1);
+        session.receive(events, commands).await?;
+        assert!(
+            matches!(queue.try_recv()?, Command::Status { text, .. } if text == "Still connected")
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn startup_timeout_surfaces_passive_tcp_diagnostic_for_native_peer() -> Result<()> {
         let opts = Options::parse_from(["freefall"]);
@@ -4452,11 +4525,24 @@ mod tests {
                     ])
                     .to_string(),
                 )?;
-                image::RgbImage::from_pixel(2560, 720, image::Rgb([40, 120, 220]))
-                    .save("all.jpg")?;
+                image::RgbImage::from_pixel(1280, 720, image::Rgb([40, 120, 220]))
+                    .save("tile.jpg")?;
                 fs::write(
                     "grim",
-                    "#!/bin/sh\nn=0\ntest -f grim-count && read -r n < grim-count\nn=$((n + 1))\necho \"$n\" > grim-count\ncase \"$n\" in\n    1) exec \"$CAT\" all.jpg ;;\n    2) \"$SLEEP\" 1.7 && exec \"$CAT\" all.jpg ;;\n    3|4|5) exit 1 ;;\n    *) exec \"$CAT\" all.jpg ;;\nesac\n",
+                    r#"#!/bin/sh
+while test "$#" -gt 0 && test "$1" != -o; do shift; done
+test "$#" -ge 2 || exit 1
+count="grim-count-$2"
+n=0
+test -f "$count" && read -r n < "$count"
+n=$((n + 1))
+echo "$n" > "$count"
+case "$n" in
+    2) "$SLEEP" 1.7 ;;
+    3|4|5) exit 1 ;;
+esac
+exec "$CAT" tile.jpg
+"#,
                 )?;
                 fs::set_permissions("grim", fs::Permissions::from_mode(0o700))?;
 
@@ -4491,7 +4577,10 @@ mod tests {
                     tokio::try_join!(session.run(&mut backend, events), driver)
                 })
                 .await??;
-                assert!(fs::read_to_string("grim-count")?.trim().parse::<u32>()? >= 6);
+                for name in ["DP-1", "DP-2"] {
+                    let count = fs::read_to_string(format!("grim-count-{name}"))?;
+                    assert!(count.trim().parse::<u32>()? >= 6);
+                }
                 Ok(())
             },
         )

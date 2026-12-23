@@ -167,6 +167,52 @@ enum HyprlandInput {
     Ydotool,
 }
 
+#[derive(PartialEq)]
+enum HyprlandTarget {
+    Wayland(u64),
+    XWayland { address: u64, pid: u32 },
+    DmsLauncher,
+}
+
+async fn launcher_status() -> Result<Value> {
+    let data = run("dms", &["ipc", "call", "island", "status"]).await?;
+    Ok(serde_json::from_str(&data)?)
+}
+
+impl HyprlandTarget {
+    async fn active() -> Result<Self> {
+        let raw = run("hyprctl", &["activewindow", "-j"]).await?;
+        let window: Value = serde_json::from_str(&raw)?;
+        let address = window["address"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("0x"))
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .filter(|&addr| addr != 0)
+            .context("Missing or invalid Hyprland keyboard focus")?;
+        match window["xwayland"].as_bool() {
+            Some(false) => Ok(Self::Wayland(address)),
+            Some(true) => {
+                let pid = window["pid"]
+                    .as_u64()
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .filter(|&pid| pid != 0)
+                    .context("Missing or invalid XWayland window PID")?;
+                Ok(Self::XWayland { address, pid })
+            }
+            None => bail!("Missing Hyprland window type"),
+        }
+    }
+
+    async fn check(&self) -> Result<()> {
+        let focused = match self {
+            Self::DmsLauncher => launcher_status().await?["launcherInputFocused"] == true,
+            _ => Self::active().await? == *self,
+        };
+        ensure!(focused, "Hyprland keyboard focus changed");
+        Ok(())
+    }
+}
+
 enum WaylandDevices {
     Idle,
     Running {
@@ -729,6 +775,7 @@ impl Linux {
         if let Some(desktop) = &self.monitor.x11 {
             return desktop.layout.position(cursor);
         }
+        self.monitor.check_hyprland_pointer(cursor)?;
         Ok(self.monitor.position(cursor))
     }
 
@@ -801,6 +848,7 @@ impl Linux {
     }
 
     async fn ensure_output_cursor(&mut self) -> Result<()> {
+        self.monitor.check_hyprland_pointer(self.cursor)?;
         if self.niri() {
             self.move_to(self.cursor).await?;
         }
@@ -809,6 +857,9 @@ impl Linux {
 
     async fn button(&mut self, button: &str, down: bool) -> Result<()> {
         let code = keys::button(button)?;
+        if down {
+            self.monitor.check_hyprland_pointer(self.cursor)?;
+        }
         if self.portal_scoped() {
             self.ensure_portal_pointer()?;
             if down {
@@ -955,7 +1006,7 @@ impl Linux {
             .map(|m| keys::enigo_modifier(m))
             .collect::<Result<_>>()?;
         if enigo_mods.is_empty() && key.chars().count() == 1 && !key.contains(['\n', '\r', '\t']) {
-            return self.type_part(key).await;
+            return self.type_part(key, None).await;
         }
         let target =
             if !enigo_mods.is_empty() && key.len() == 1 && key.as_bytes()[0].is_ascii_uppercase() {
@@ -997,13 +1048,22 @@ impl Linux {
     }
 
     async fn press(&mut self, key: &str, mods: &[String]) -> Result<()> {
+        self.press_with_target(key, mods, None).await
+    }
+
+    async fn press_with_target(
+        &mut self,
+        key: &str,
+        mods: &[String],
+        target: Option<&HyprlandTarget>,
+    ) -> Result<()> {
         if self.x11() {
             return self.press_x11(key, mods).await;
         }
         if self.portal_scoped() {
             self.ensure_portal_keyboard()?;
             if mods.is_empty() && key.chars().count() == 1 && !key.contains(['\n', '\r', '\t']) {
-                return self.type_part(key).await;
+                return self.type_part(key, None).await;
             }
             let mask = keys::mask(mods)?;
             if let Some((code, shifted)) = keys::key(key) {
@@ -1045,11 +1105,14 @@ impl Linux {
             // assigns temporary keycodes which can trigger a different binding.
             let ctrl_alt_fn = matches!(code, 59..=68 | 87 | 88) && mask & (4 | 8) == (4 | 8);
             let shortcut = !mods.is_empty() || key.len() > 1 || key == " ";
-            if self.requires_virtual_input()
+            let virtual_input = self.requires_virtual_input()
                 || super_chord
                 || self.hyprland() && (code == keys::KEY_LEFTMETA || ctrl_alt_fn)
-                || shortcut && self.use_virtual_input().await
-            {
+                || shortcut && self.use_virtual_input().await;
+            if let Some(target) = target {
+                target.check().await?;
+            }
+            if virtual_input {
                 return self
                     .send_device_input(
                         json!({"op":"press","code":code,"mods":mask|u32::from(shifted)}),
@@ -1081,7 +1144,8 @@ impl Linux {
         }
         ensure!(!super_chord, "Unsupported key in Super shortcut: {key}");
         if mods.is_empty() && key.chars().count() == 1 && !key.contains(['\n', '\r', '\t']) {
-            return self.type_part(key).await;
+            let target = self.text_target().await?;
+            return self.type_part(key, target.as_ref()).await;
         }
         let name = keys::wtype_key(key);
         ensure!(!name.is_empty(), "Missing key name");
@@ -1100,7 +1164,93 @@ impl Linux {
         Ok(())
     }
 
-    async fn type_part(&mut self, text: &str) -> Result<()> {
+    async fn text_target(&self) -> Result<Option<HyprlandTarget>> {
+        if !cfg!(target_os = "linux") || !self.hyprland() || self.portal_scoped() {
+            return Ok(None);
+        }
+        ensure!(
+            self.modifiers.is_empty() && self.held_keys.is_empty(),
+            "Release held keys before typing text"
+        );
+        // A layer-shell launcher can have keyboard focus over an unrelated XWayland window.
+        if self.dms {
+            self.wait_for_launcher(false).await?;
+            return Ok(Some(HyprlandTarget::DmsLauncher));
+        }
+        Ok(Some(HyprlandTarget::active().await?))
+    }
+
+    async fn hyprland_text(&mut self, mut text: &str, target: &HyprlandTarget) -> Result<()> {
+        // wtype assigns temporary codes starting at KEY_1. XWayland can read
+        // "Yes" as "123", and Chromium can treat codes 14/15 as Backspace/Tab.
+        const BATCH: usize = 40;
+        let printable = text.bytes().all(|b| matches!(b, b' '..=b'~'));
+        if printable && self.use_virtual_input().await {
+            sleep(Duration::from_millis(45)).await;
+            for i in 0..text.len() {
+                if i % BATCH == 0 {
+                    target.check().await?;
+                }
+                let (code, shifted) =
+                    keys::key(&text[i..=i]).context("Unsupported printable key")?;
+                self.send_device_input(json!({"op":"press","code":code,"mods":u32::from(shifted)}))
+                    .await?;
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if let HyprlandTarget::XWayland { pid, .. } = *target {
+            // Verify the X server is targeting the same client before typing.
+            let mut chars = text.chars().peekable();
+            while chars.peek().is_some() {
+                let owned: String = chars.by_ref().take(BATCH).collect();
+                target.check().await?;
+                self.enigo_input(X11Action::Keyboard, move |enigo| {
+                    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+                    let (conn, _) = x11rb::connect(None)?;
+                    let focus = conn.get_input_focus()?.reply()?.focus;
+                    let atom = conn.intern_atom(true, b"_NET_WM_PID")?.reply()?.atom;
+                    let prop = conn
+                        .get_property(false, focus, atom, AtomEnum::CARDINAL, 0, 1)?
+                        .reply()?;
+                    let owner = prop.value32().and_then(|mut values| values.next());
+                    ensure!(owner == Some(pid), "XWayland keyboard focus mismatch");
+                    enigo
+                        .text(&owned)
+                        .map_err(|e| anyhow!("XWayland text input failed: {e}"))
+                })
+                .await?;
+            }
+            return Ok(());
+        }
+        let wtype = executable("wtype").is_some();
+        ensure!(
+            wtype || printable && executable("ydotool").is_some(),
+            "Hyprland needs freefall-wayland or ydotoold for ASCII text and wtype for native Wayland Unicode text"
+        );
+        // Limit each wtype keymap to codes 2..=13.
+        let limit = if wtype { 12 } else { BATCH };
+        while !text.is_empty() {
+            let end = text
+                .char_indices()
+                .nth(limit)
+                .map_or(text.len(), |(i, _)| i);
+            let (part, tail) = text.split_at(end);
+            target.check().await?;
+            if wtype {
+                run("wtype", &["-s", "45", "--", part]).await?;
+            } else {
+                self.ydotool_type(part).await?;
+            }
+            text = tail;
+        }
+        Ok(())
+    }
+
+    async fn type_part(&mut self, text: &str, target: Option<&HyprlandTarget>) -> Result<()> {
+        if let Some(target) = target {
+            return self.hyprland_text(text, target).await;
+        }
         if self.portal_scoped() {
             return self.portal_keyboard()?.type_text(text).await;
         }
@@ -1151,20 +1301,26 @@ impl Linux {
         if self.portal_scoped() {
             self.ensure_portal_keyboard()?;
         }
-        if self.dms {
-            self.wait_for_launcher(false).await?;
+        if text.is_empty() {
+            return Ok(());
         }
+        let target = self.text_target().await?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         for chunk in text.split_inclusive(['\n', '\t']) {
+            ensure!(
+                self.dms || target != Some(HyprlandTarget::DmsLauncher),
+                "Launcher closed during text input"
+            );
             let part = chunk.trim_end_matches(['\n', '\t']);
             if !part.is_empty() {
-                self.type_part(part).await?;
+                self.type_part(part, target.as_ref()).await?;
             }
             if chunk.ends_with('\n') {
-                self.press("enter", &[]).await?;
+                self.press_with_target("enter", &[], target.as_ref())
+                    .await?;
             }
             if chunk.ends_with('\t') {
-                self.press("tab", &[]).await?;
+                self.press_with_target("tab", &[], target.as_ref()).await?;
             }
         }
         Ok(())
@@ -1173,8 +1329,7 @@ impl Linux {
     async fn wait_for_launcher(&self, require_match: bool) -> Result<()> {
         let deadline = Instant::now() + Duration::from_millis(1500);
         loop {
-            let data = run("dms", &["ipc", "call", "island", "status"]).await?;
-            let status: Value = serde_json::from_str(&data)?;
+            let status = launcher_status().await?;
             if status.get("launcherInputFocused").is_none() {
                 // Older DMS versions don't report focus.
                 sleep(Duration::from_millis(180)).await;
@@ -1412,6 +1567,9 @@ impl Linux {
                 desktop.layout.check_segment(previous, next)?;
                 previous = next;
             }
+        }
+        for &point in &path {
+            self.monitor.check_hyprland_pointer(point)?;
         }
         if cmd.get("from").is_some() || self.x11() {
             self.move_to(start).await?;

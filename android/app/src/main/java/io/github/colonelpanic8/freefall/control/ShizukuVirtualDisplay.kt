@@ -160,16 +160,17 @@ internal class ShizukuVirtualDisplay private constructor(
     fun runCommand(
         method: String,
         params: JsonObject,
+        editFocusedText: (String, Boolean) -> Unit,
     ) {
         ensureAwake()
         try {
-            ShizukuPrimitives.run(injector, method, params)
+            ShizukuPrimitives.run(injector, method, params, editFocusedText)
         } catch (error: ShizukuPrimitives.Failure) {
             if (error.dispatched || !error.recoverable) throw error
             Log.w(TAG, "Retrying virtual $method after input rejection (${error.message})")
             Thread.sleep(RETRY_SETTLE_MILLIS)
             ensureAwake()
-            ShizukuPrimitives.run(injector, method, params)
+            ShizukuPrimitives.run(injector, method, params, editFocusedText)
             Log.i(TAG, "Recovered virtual $method on retry")
         }
         synchronized(frameState.lock) {
@@ -185,8 +186,12 @@ internal class ShizukuVirtualDisplay private constructor(
         readerThread.quitSafely()
     }
 
-    private fun ensureAwake(allowSharedWake: Boolean = false) {
+    fun checkOpen() {
         check(!closed.get() && !Thread.currentThread().isInterrupted) { "Virtual display is closed" }
+    }
+
+    private fun ensureAwake(allowSharedWake: Boolean = false) {
+        checkOpen()
         if (isDisplayInteractive(powerManager, displayId, virtualDisplay.display)) return
         check(!sharedPowerGroup || allowSharedWake) { "The virtual display shares the phone’s power state. Wake the phone and try again." }
         checkNotNull(powerManager) { "This Android build cannot wake the virtual display independently." }
@@ -232,8 +237,6 @@ internal class ShizukuVirtualDisplay private constructor(
                 ScreenPrimitives.GLOBAL_NOTIFICATIONS, 8 -> launchVirtualPanel(displayId, NOTIFICATIONS_ACTIVITY)
                 else -> false
             }
-
-        override fun replaceFocusedText(text: String): Boolean = false
 
         fun sendKeyCode(keyCode: Int): Boolean {
             val now = SystemClock.uptimeMillis()

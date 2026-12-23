@@ -259,7 +259,9 @@ impl Backend {
                 };
                 let capture = Capture::new(Source::Windows(monitor.clone()));
                 let screen = monitor.screen;
-                let input = Input::Windows(Box::new(Windows::new(monitor)));
+                let mut windows = Windows::new(monitor);
+                windows.speed = opts.loaded_config.windows_action_speed.unwrap_or_default();
+                let input = Input::Windows(Box::new(windows));
                 (screen, capture, renderer, input)
             }
             Mode::Android => {

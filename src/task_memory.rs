@@ -388,6 +388,104 @@ struct Parts {
     data: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deletion {
+    fingerprint: [u8; 32],
+    index: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct Listing {
+    pub fingerprint: [u8; 32],
+    pub pending: bool,
+    pub rows: Vec<(&'static str, String)>,
+}
+
+impl Listing {
+    pub(crate) fn deletion(&self, index: usize) -> Deletion {
+        Deletion {
+            fingerprint: self.fingerprint,
+            index,
+        }
+    }
+}
+
+impl std::fmt::Debug for Listing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listing")
+            .field("rows", &self.rows.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn caption(row: &Value) -> String {
+    ["title", "text", "summary"]
+        .into_iter()
+        .find_map(|k| row[k].as_str().filter(|s| !s.trim().is_empty()))
+        .unwrap_or("No plain text preview")
+        .chars()
+        .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+        .filter(|ch| !ch.is_control())
+        .take(256)
+        .collect()
+}
+
+pub(crate) fn listing_for(dir: &Path, key: &str, delete: Option<Deletion>) -> Result<Listing> {
+    let (_lock, path) = Store::lock_path(dir, key)?;
+    let mut archive = Store::read(&path)?;
+    // Bind the selected row to the exact archive and namespace shown to the user.
+    // A reconnect, expiration or profile edit invalidates the confirmation.
+    let fingerprint = |a: &Archive| -> Result<[u8; 32]> {
+        Ok(Sha256::new()
+            .chain_update(key)
+            .chain_update(serde_json::to_vec(a)?)
+            .finalize()
+            .into())
+    };
+    let pending = archive.has_pending_task();
+    if let Some(delete) = delete {
+        let index = delete.index;
+        ensure!(
+            !pending && fingerprint(&archive)? == delete.fingerprint,
+            "History changed"
+        );
+        let tasks = archive.tasks.len();
+        if index < tasks {
+            let id = *archive.tasks.keys().nth(index).context("Missing task")?;
+            archive.tasks.remove(&id);
+            let linked = |v: &Value| {
+                ["owner_task_id", "task_id"]
+                    .iter()
+                    .any(|k| v[*k].as_u64() == Some(id))
+            };
+            archive.files.retain(|_, file| !linked(file));
+            archive.items.retain(|_, item| !linked(item));
+        } else {
+            let id = archive
+                .items
+                .keys()
+                .nth(index - tasks)
+                .context("Missing item")?
+                .clone();
+            archive.items.remove(&id);
+        }
+        // The next connection starts a fresh stream for completed tasks. Don't
+        // invent a server commit or move its revision / task counter backwards.
+        archive.snapshot()?;
+        Store::save(&path, &archive)?;
+    }
+    Ok(Listing {
+        fingerprint: fingerprint(&archive)?,
+        pending,
+        rows: archive
+            .tasks
+            .values()
+            .map(|t| ("Task", caption(t)))
+            .chain(archive.items.values().map(|v| ("Item", caption(v))))
+            .collect(),
+    })
+}
+
 // Closing the parent descriptor alone may leave a Unix open-file-description
 // lock held by a background child between fork and exec. Explicitly unlock
 // at the end of the transaction/session, as we do for the account store.
@@ -433,9 +531,8 @@ impl Store {
         Ok((lock, path))
     }
 
-    fn open(dir: &Path, key: &str) -> Result<Self> {
-        let (lock, path) = Self::lock_path(dir, key)?;
-        let mut archive = match read_private_archive(&path)? {
+    fn read(path: &Path) -> Result<Archive> {
+        let mut archive = match read_private_archive(path)? {
             Some(bytes) => {
                 let data: Archive = serde_json::from_slice(&bytes)
                     .map_err(|_| anyhow::anyhow!("Invalid archive, refusing to overwrite"))?;
@@ -454,7 +551,7 @@ impl Store {
                     "Inconsistent archive"
                 );
                 if now()?.saturating_sub(data.created) >= LIFETIME {
-                    fs::remove_file(&path)?;
+                    fs::remove_file(path)?;
                     Archive::fresh()?
                 } else {
                     data
@@ -464,6 +561,31 @@ impl Store {
         };
         let opened = now()?;
         archive.items.retain(|_, v| !expired(v, opened));
+        Ok(archive)
+    }
+
+    fn save(path: &Path, next: &Archive) -> Result<()> {
+        let bytes = serde_json::to_vec(next)?;
+        ensure!(bytes.len() <= MAX_STORE, "Local task memory exceeds 32 MiB");
+        let dir = path.parent().context("No archive directory")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    fn open(dir: &Path, key: &str) -> Result<Self> {
+        let (lock, path) = Self::lock_path(dir, key)?;
+        let mut archive = Self::read(&path)?;
         // Keep the archive revision and records even if this is a new stream.
         // Do not persist a speculative ID until the first committed update.
         if archive.revision > 0 && !archive.has_pending_task() {
@@ -551,21 +673,7 @@ impl Store {
                 next.recent.pop_front();
             }
             next.snapshot()?;
-            let bytes = serde_json::to_vec(&next)?;
-            ensure!(bytes.len() <= MAX_STORE, "Local task memory exceeds 32 MiB");
-            let dir = self.path.parent().context("No archive directory")?;
-            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                tmp.as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            tmp.write_all(&bytes)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(&self.path).map_err(|e| e.error)?;
-            #[cfg(unix)]
-            File::open(dir)?.sync_all()?;
+            Self::save(&self.path, &next)?;
             self.archive = next;
             self.archive.revision
         };
@@ -846,6 +954,95 @@ mod tests {
     }
 
     #[test]
+    fn local_deletion_rechecks_identity_and_preserves_other_records_on_reconnect() -> Result<()> {
+        let (_root, dir) = store_dir()?;
+        {
+            let mut store = Store::open(&dir, "a")?;
+            let mut event = first();
+            event["update"]["upsert_tasks"][0]["state"] = json!("done");
+            event["update"]["upsert_items"][0]["task_id"] = json!(7);
+            store.handle(&event)?;
+            assert!(listing_for(&dir, "a", None).is_err());
+            // Even byte-identical archives must not share confirmations.
+            Store::save(&dir.join("b.json"), &store.archive)?;
+        }
+        let before = listing_for(&dir, "a", None)?;
+        assert_eq!(before.rows[0].1, "test");
+        assert_eq!(before.rows[1].1, "No plain text preview");
+        let remove = Some(before.deletion(0));
+        assert!(listing_for(&dir, "b", remove).is_err());
+        let now = listing_for(&dir, "a", remove)?;
+        assert_eq!(now.rows, [("Item", "visible".to_owned())]);
+        assert!(listing_for(&dir, "a", remove).is_err());
+        {
+            let mut store = Store::open(&dir, "a")?;
+            let mut offer = json!({});
+            store.extend_offer(&mut offer)?;
+            assert_eq!(offer["history"]["resume"], false);
+            assert_eq!(offer["state_snapshot"]["tasks"], json!([]));
+            assert_eq!(offer["state_snapshot"]["files"], json!([]));
+            assert_eq!(offer["state_snapshot"]["revision"], 1);
+            assert_eq!(offer["state_snapshot"]["next_task_id"], 8);
+            let page = unpack(&store.handle(&request(1, 0))?, 1, 0)?;
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0]["text"], "visible");
+        }
+        assert!(
+            listing_for(&dir, "a", Some(now.deletion(0)))?
+                .rows
+                .is_empty()
+        );
+        assert_eq!(listing_for(&dir, "b", None)?.rows.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn session_write_between_preview_and_delete_invalidates_row_indices() -> Result<()> {
+        let (_root, dir) = store_dir()?;
+        let mut event = first();
+        event["update"]["upsert_tasks"][0]["state"] = json!("done");
+        Store::open(&dir, "a")?.handle(&event)?;
+        let before = listing_for(&dir, "a", None)?;
+        let delete = Some(before.deletion(2));
+        let mut writer = Store::open(&dir, "a")?;
+        assert!(listing_for(&dir, "a", delete).is_err());
+        writer.commit(&json!({
+            "base_revision": 1, "update_id": "b",
+            "upsert_items": [{"id":"0", "text":"inserted before selection"}]
+        }))?;
+        let path = writer.path.clone();
+        drop(writer);
+        let bytes = fs::read(&path)?;
+        assert!(listing_for(&dir, "a", delete).is_err());
+        assert_eq!(fs::read(&path)?, bytes);
+        let after = listing_for(&dir, "a", None)?;
+        assert_eq!(after.rows[3].1, "visible");
+        let updated = listing_for(&dir, "a", Some(after.deletion(3)))?;
+        assert_eq!(updated.rows, after.rows[..3]);
+        Ok(())
+    }
+
+    #[test]
+    fn previews_bound_unicode_and_leave_sealed_fields_opaque() {
+        let row = json!({"text": format!("one\ntwo\t{}", "界".repeat(300)), "ciphertext":"secret"});
+        assert_eq!(caption(&row), format!("one two {}", "界".repeat(248)));
+        assert_eq!(
+            caption(&json!({"ciphertext":"secret"})),
+            "No plain text preview"
+        );
+    }
+
+    #[test]
+    fn pending_history_is_read_only() -> Result<()> {
+        let (_root, dir) = store_dir()?;
+        Store::open(&dir, "a")?.handle(&first())?;
+        let view = listing_for(&dir, "a", None)?;
+        assert!(view.pending);
+        assert!(listing_for(&dir, "a", Some(view.deletion(0))).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn finished_tasks_start_new_stream_without_losing_archive() -> Result<()> {
         let (_root, dir) = store_dir()?;
         let mut old = Store::open(&dir, "x")?;
@@ -1091,11 +1288,18 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         assert!(Store::open(&dir, "priv").is_err());
 
+        let mut event = first();
+        event["update"]["upsert_tasks"][0]["state"] = json!("done");
+        Store::open(&dir, "link")?.handle(&event)?;
+        let view = listing_for(&dir, "link", None)?;
         let target = dir.join("target.json");
-        fs::write(&target, b"{}")?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+        fs::rename(dir.join("link.json"), &target)?;
+        let bytes = fs::read(&target)?;
         symlink(&target, dir.join("link.json"))?;
         assert!(Store::open(&dir, "link").is_err());
+        assert!(listing_for(&dir, "link", Some(view.deletion(0))).is_err());
+        assert!(dir.join("link.json").is_symlink());
+        assert_eq!(fs::read(target)?, bytes);
 
         let loose = root.path().join("loose");
         fs::create_dir(&loose)?;

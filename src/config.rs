@@ -26,6 +26,16 @@ pub const DEFAULT_MIC: bool = true;
 pub const DEFAULT_AUTO_UPDATE: bool = true;
 pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
 
+/// How quickly the Windows backend performs pointer, click and typing commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionSpeed {
+    Deliberate,
+    Balanced,
+    #[default]
+    Fast,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewChange {
@@ -207,6 +217,10 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close_to_tray: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_show_hotkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_stop_hotkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic: Option<bool>,
@@ -254,6 +268,8 @@ pub struct ConfigFile {
     pub ios_mjpeg_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ios_view: Option<IosView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_action_speed: Option<ActionSpeed>,
     #[serde(skip_serializing_if = "Actions::is_empty")]
     pub(crate) actions: Actions,
 }
@@ -612,6 +628,8 @@ mod tests {
         let mut cfg = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             close_to_tray: Some(true),
+            windows_show_hotkey: Some("Ctrl+Alt+F".into()),
+            windows_stop_hotkey: Some("Ctrl+Alt+S".into()),
             auto_update: Some(false),
             mic: Some(true),
             mic_device: Some("alsa_input.usb-Blue_Yeti-00.mono-fallback".into()),
@@ -640,6 +658,7 @@ mod tests {
             ios_wda_url: Some("http://127.0.0.1:8100".into()),
             ios_mjpeg_url: Some("off".into()),
             ios_view: Some(IosView::Text),
+            windows_action_speed: Some(ActionSpeed::Balanced),
             actions: Actions::default(),
         };
         cfg.set_wake_config(&WakeConfig {

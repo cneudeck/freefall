@@ -61,6 +61,7 @@ pub struct Windows {
     monitor: Monitor,
     cursor: Cursor,
     enigo: Option<Arc<Mutex<Enigo>>>,
+    pub(super) speed: ActionSpeed,
     buttons: BTreeSet<String>,
     held_keys: Vec<EnigoKey>,
     #[cfg(test)]
@@ -70,9 +71,42 @@ pub struct Windows {
     #[cfg(test)]
     text_events: Option<Vec<String>>,
     #[cfg(test)]
+    moves: Vec<Cursor>,
+    #[cfg(test)]
     fail_input: bool,
     pub modifiers: Vec<String>,
     pending_keys: Vec<EnigoKey>,
+}
+
+use crate::config::ActionSpeed;
+
+impl ActionSpeed {
+    fn steps(self, dragging: bool) -> u32 {
+        match (self, dragging) {
+            (Self::Fast, false) => 1,
+            (Self::Fast, true) | (Self::Balanced, false) => 8,
+            (Self::Balanced, true) | (Self::Deliberate, false) => 16,
+            (Self::Deliberate, true) => 24,
+        }
+    }
+
+    fn interval(self) -> Duration {
+        Duration::from_millis(match self {
+            Self::Deliberate => 80,
+            Self::Balanced => 35,
+            Self::Fast => 0,
+        })
+    }
+}
+
+fn waypoint(start: Cursor, end: Cursor, step: u32, steps: u32) -> Cursor {
+    let n = u64::from(steps);
+    let i = u64::from(step);
+    let axis = |a: u32, b: u32| ((u64::from(a) * (n - i) + u64::from(b) * i + n / 2) / n) as u32;
+    Cursor {
+        x: axis(start.x, end.x),
+        y: axis(start.y, end.y),
+    }
 }
 
 enum HeldInput<'a> {
@@ -86,6 +120,7 @@ impl Windows {
             cursor: Cursor::center(monitor.screen),
             monitor,
             enigo: None,
+            speed: ActionSpeed::default(),
             buttons: BTreeSet::new(),
             held_keys: vec![],
             #[cfg(test)]
@@ -94,6 +129,8 @@ impl Windows {
             scroll_events: None,
             #[cfg(test)]
             text_events: None,
+            #[cfg(test)]
+            moves: vec![],
             #[cfg(test)]
             fail_input: false,
             modifiers: vec![],
@@ -147,6 +184,7 @@ impl Windows {
         if self.key_events.is_some() {
             ensure!(!self.fail_input, "Injected Windows input failure");
             self.cursor = cursor;
+            self.moves.push(cursor);
             return Ok(());
         }
         let (sx, sy) = self.monitor.position(cursor);
@@ -357,10 +395,72 @@ impl Windows {
         self.press(key, mods).await
     }
 
+    /// Where the pointer is now. Local input or a display change can make the
+    /// last commanded position stale.
+    fn motion_origin(&self) -> Cursor {
+        #[cfg(test)]
+        if self.key_events.is_some() {
+            return self.cursor;
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+            let mut point = POINT::default();
+            if unsafe { GetCursorPos(&mut point) } != 0 {
+                return self.monitor.cursor_at((point.x, point.y));
+            }
+        }
+        self.cursor
+    }
+
+    async fn glide(&mut self, end: Cursor, drag: bool) -> Result<()> {
+        let start = if self.speed == ActionSpeed::Fast {
+            self.cursor
+        } else {
+            self.motion_origin()
+        };
+        let mut steps = self.speed.steps(drag);
+        if !drag {
+            // Drags keep every step because apps need time to recognize the gesture.
+            let distance = start.x.abs_diff(end.x).max(start.y.abs_diff(end.y));
+            steps = steps.min(distance.max(1));
+        }
+        for step in 1..=steps {
+            if steps > 1 {
+                sleep(Duration::from_millis(15)).await;
+            }
+            self.move_to(waypoint(start, end, step, steps)).await?;
+        }
+        Ok(())
+    }
+
+    async fn paced_text(&mut self, text: &str) -> Result<()> {
+        let size = match self.speed {
+            ActionSpeed::Fast => return self.type_text(text).await,
+            ActionSpeed::Balanced => 12,
+            ActionSpeed::Deliberate => 4,
+        };
+        // Normalize before splitting so a CRLF at a boundary still yields one Return.
+        ensure!(!text.contains('\0'), "Invalid text");
+        let normalized = text.replace("\r\n", "\n");
+        // Keep long pastes bounded to 24 groups regardless of the text length.
+        let size = size.max(normalized.chars().count().div_ceil(24));
+        let mut rest = normalized.as_str();
+        while !rest.is_empty() {
+            let end = rest.char_indices().nth(size).map_or(rest.len(), |(i, _)| i);
+            self.type_text(&rest[..end]).await?;
+            rest = &rest[end..];
+            if !rest.is_empty() {
+                sleep(self.speed.interval()).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn drag(&mut self, cmd: &Value, button: &str) -> Result<()> {
         keys::enigo_button(button)?;
         if let Some(start) = cmd.get("from") {
-            self.move_to(self.cursor.target(start, self.monitor.screen)?)
+            self.glide(self.cursor.target(start, self.monitor.screen)?, false)
                 .await?;
         }
         let target = cmd.get("to").unwrap_or(cmd);
@@ -370,15 +470,7 @@ impl Windows {
         let start = self.cursor;
         let end = start.target(target, self.monitor.screen)?;
         self.hold_input(HeldInput::Button(button), true).await?;
-        for i in 1..=8 {
-            sleep(Duration::from_millis(15)).await;
-            let interpolate = |x: u32, y: u32| (x * (8 - i) + y * i + 4) / 8;
-            self.move_to(Cursor {
-                x: interpolate(start.x, end.x),
-                y: interpolate(start.y, end.y),
-            })
-            .await?;
-        }
+        self.glide(end, true).await?;
         self.hold_input(HeldInput::Button(button), false).await
     }
 
@@ -482,7 +574,7 @@ impl Windows {
         let button = cmd["button"].as_str().unwrap_or("left");
         match kind {
             "computer.move" => {
-                self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
+                self.glide(self.cursor.target(cmd, self.monitor.screen)?, false)
                     .await?
             }
             "computer.click" => {
@@ -494,11 +586,14 @@ impl Windows {
                 ensure!((1..=3).contains(&count), "Invalid click count");
                 keys::enigo_button(button)?;
                 if cmd.get("x").is_some() || cmd.get("y").is_some() {
-                    self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
+                    self.glide(self.cursor.target(cmd, self.monitor.screen)?, false)
                         .await?;
                 }
                 self.start_pointer_modifiers().await?;
-                for _ in 0..count {
+                for click in 0..count {
+                    if click > 0 && !self.speed.interval().is_zero() {
+                        sleep(self.speed.interval()).await;
+                    }
                     self.button(button, true).await?;
                     self.button(button, false).await?;
                 }
@@ -516,7 +611,7 @@ impl Windows {
                 let (dx, raw_dy) = keys::scroll(cmd);
                 let dy = if vertical || legacy { raw_dy } else { 0 };
                 if !legacy && (cmd.get("x").is_some() || cmd.get("y").is_some()) {
-                    self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
+                    self.glide(self.cursor.target(cmd, self.monitor.screen)?, false)
                         .await?;
                 }
                 #[cfg(test)]
@@ -552,7 +647,7 @@ impl Windows {
                     let button = button.to_ascii_lowercase();
                     keys::enigo_button(&button)?;
                     if down && (cmd.get("x").is_some() || cmd.get("y").is_some()) {
-                        self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
+                        self.glide(self.cursor.target(cmd, self.monitor.screen)?, false)
                             .await?;
                     }
                     self.hold_input(HeldInput::Button(&button), down).await?;
@@ -570,7 +665,7 @@ impl Windows {
             }
             "computer.hotkey" => self.hotkey(cmd).await?,
             "computer.text" => {
-                self.type_text(cmd["text"].as_str().context("Missing text")?)
+                self.paced_text(cmd["text"].as_str().context("Missing text")?)
                     .await?
             }
             "computer.inspect" => println!("[COMMAND OUTPUT] {}", self.inspect()),
@@ -812,6 +907,136 @@ mod tests {
         assert!(win.enigo.is_none());
 
         win.reset().await;
+        Ok(())
+    }
+
+    #[test]
+    fn motion_is_monotone_and_lands_on_the_exact_target() {
+        let start = Cursor { x: 0, y: u32::MAX };
+        let end = Cursor { x: u32::MAX, y: 7 };
+        for mode in [
+            ActionSpeed::Fast,
+            ActionSpeed::Balanced,
+            ActionSpeed::Deliberate,
+        ] {
+            for drag in [false, true] {
+                let n = mode.steps(drag);
+                let mut previous = start;
+                for i in 1..=n {
+                    let next = waypoint(start, end, i, n);
+                    assert!(next.x >= previous.x && next.y <= previous.y);
+                    previous = next;
+                }
+                assert_eq!(previous, end);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_keeps_direct_moves_and_the_original_drag_path() -> Result<()> {
+        let mut win = recording_input();
+        let start = tokio::time::Instant::now();
+        win.execute("computer.move", &json!({"x":80, "y":0}))
+            .await?;
+        win.execute("computer.click", &json!({"x":0, "y":8, "count":3}))
+            .await?;
+        win.execute("computer.text", &json!({"text":"a long line of text"}))
+            .await?;
+        assert_eq!(win.moves, [Cursor { x: 80, y: 0 }, Cursor { x: 0, y: 8 }]);
+        assert_eq!(win.text_events.as_ref().unwrap().len(), 1);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        win.moves.clear();
+        win.execute("computer.drag", &json!({"x":80, "y":0}))
+            .await?;
+        let path: Vec<_> = (1..=8)
+            .map(|i| Cursor {
+                x: i * 10,
+                y: 8 - i,
+            })
+            .collect();
+        assert_eq!(win.moves, path);
+        assert_eq!(start.elapsed(), Duration::from_millis(120));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slower_moves_skip_steps_that_would_not_move_the_pointer() -> Result<()> {
+        let mut win = recording_input();
+        win.speed = ActionSpeed::Deliberate;
+        win.cursor = Cursor { x: 100, y: 100 };
+        let start = tokio::time::Instant::now();
+        win.execute("computer.click", &json!({"x":100, "y":100}))
+            .await?;
+        assert_eq!(win.moves, [Cursor { x: 100, y: 100 }]);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        win.moves.clear();
+        win.execute("computer.move", &json!({"x":103, "y":99}))
+            .await?;
+        assert_eq!(win.moves.len(), 3);
+        assert_eq!(win.cursor, Cursor { x: 103, y: 99 });
+
+        win.moves.clear();
+        win.execute("computer.move", &json!({"x":900, "y":500}))
+            .await?;
+        assert_eq!(win.moves.len(), 16);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_canceled_slow_drag_can_still_release_its_button() -> Result<()> {
+        let mut win = recording_input();
+        win.speed = ActionSpeed::Deliberate;
+        let gesture = json!({"from":{"x":0, "y":0}, "to":{"x":1000, "y":500}});
+        let drag = win.execute("computer.drag", &gesture);
+        assert!(timeout(Duration::from_millis(400), drag).await.is_err());
+        assert!(win.cursor.x > 0 && win.cursor.x < 1000);
+        assert!(win.buttons.contains("left"));
+        win.reset().await;
+        assert!(win.buttons.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_pastes_do_not_add_unbounded_delays() -> Result<()> {
+        let mut win = recording_input();
+        win.speed = ActionSpeed::Deliberate;
+        let text = "🌍".repeat(8192);
+        let start = tokio::time::Instant::now();
+        win.paced_text(&text).await?;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(win.text_events.unwrap().concat(), text);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacing_preserves_drag_click_and_unicode_text() -> Result<()> {
+        let mut previous = Duration::ZERO;
+        for mode in [
+            ActionSpeed::Fast,
+            ActionSpeed::Balanced,
+            ActionSpeed::Deliberate,
+        ] {
+            let mut win = recording_input();
+            win.speed = mode;
+            let start = tokio::time::Instant::now();
+            win.execute("computer.move", &json!({"x":5, "y":9})).await?;
+            win.execute("computer.drag", &json!({"x":1187, "y":2}))
+                .await?;
+            assert_eq!(win.cursor, Cursor { x: 1187, y: 2 });
+            win.execute("computer.click", &json!({"count":2})).await?;
+            assert!(win.buttons.is_empty());
+            win.execute("computer.text", &json!({"text":"汉字🙂\r\nabcdefghijklm"}))
+                .await?;
+            assert_eq!(win.text_events.unwrap().concat(), "汉字🙂abcdefghijklm");
+            assert_eq!(
+                win.key_events.unwrap(),
+                [(EnigoKey::Return, Direction::Click)]
+            );
+            assert!(start.elapsed() > previous);
+            previous = start.elapsed();
+        }
         Ok(())
     }
 

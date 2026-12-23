@@ -40,6 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -55,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -127,6 +129,7 @@ internal fun SettingsSheet(
     virtualDisplaySupported: Boolean,
     onDismiss: () -> Unit,
     onEffortChange: (String) -> Unit,
+    onCustomInstructionsChange: (String) -> Unit,
     onPreferredRouteChange: (String) -> Unit,
     onVirtualDisplayChange: (Boolean) -> Unit,
     onAssistantHandsFreeChange: (Boolean) -> Unit,
@@ -211,6 +214,10 @@ internal fun SettingsSheet(
                 selected = settings.effort,
                 onSelect = onEffortChange,
             )
+
+            // 1b. Custom instructions
+            SectionLabel("CUSTOM INSTRUCTIONS", trailing = "from the next session")
+            CustomInstructionsField(saved = settings.customInstructions, onChange = onCustomInstructionsChange)
 
             // 2. Screen control
             SectionLabel("SCREEN CONTROL")
@@ -472,6 +479,40 @@ internal fun SettingsSheet(
             Spacer(Modifier.height(8.dp))
         }
     }
+}
+
+@Composable
+private fun CustomInstructionsField(
+    saved: String,
+    onChange: (String) -> Unit,
+) {
+    // The stored value is trimmed, so binding the field to it would eat spaces and newlines while typing.
+    var draft by remember { mutableStateOf(saved) }
+    val colors = MaterialTheme.colorScheme
+    OutlinedTextField(
+        value = draft,
+        onValueChange = {
+            draft = it
+            onChange(it)
+        },
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text("Instructions for Skydive") },
+        placeholder = { Text("Reply in Spanish. Ask before sending messages.", color = colors.onSurfaceVariant) },
+        supportingText = {
+            Text("Sent to Skydive with every session, including voice assistant. Don’t include passwords.")
+        },
+        minLines = 3,
+        maxLines = 8,
+        shape = MaterialTheme.shapes.medium,
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+        colors =
+            OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = colors.surfaceContainerLowest,
+                unfocusedContainerColor = colors.surfaceContainerLowest,
+                focusedBorderColor = colors.primary,
+                unfocusedBorderColor = colors.outlineVariant,
+            ),
+    )
 }
 
 @RequiresApi(37)
