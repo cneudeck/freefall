@@ -3975,9 +3975,7 @@ struct BarApp {
     resize_retries: u8,
     prompt_open: bool,
     #[cfg(target_os = "linux")]
-    hyprland_placement: Option<tokio::sync::watch::Sender<()>>,
-    #[cfg(target_os = "linux")]
-    mapped_size: Option<Vec2>,
+    hyprland_placement: Option<hyprland::PlacementHandle>,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -4038,8 +4036,6 @@ impl BarApp {
             prompt_open: false,
             #[cfg(target_os = "linux")]
             hyprland_placement: None,
-            #[cfg(target_os = "linux")]
-            mapped_size: None,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -4105,6 +4101,10 @@ impl BarApp {
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.flush_settings(ctx);
         self.state.bar_visible = false;
+        #[cfg(target_os = "linux")]
+        if let Some(placement) = &mut self.hyprland_placement {
+            placement.hide();
+        }
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.sync_tray();
     }
@@ -4120,13 +4120,13 @@ impl BarApp {
         if let Some(visible) = effect.visibility {
             if !visible {
                 self.flush_settings(ctx);
+                #[cfg(target_os = "linux")]
+                if let Some(placement) = &mut self.hyprland_placement {
+                    placement.hide();
+                }
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
             if visible {
-                #[cfg(target_os = "linux")]
-                {
-                    self.mapped_size = None;
-                }
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 if self.keep_on_top == Some(true) {
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
@@ -8461,12 +8461,8 @@ impl eframe::App for BarApp {
         self.drain_events(&ctx);
 
         #[cfg(target_os = "linux")]
-        if let Some(placement) = &self.hyprland_placement {
-            let size = ui.max_rect().size();
-            if self.state.bar_visible && self.mapped_size != Some(size) {
-                self.mapped_size = Some(size);
-                placement.send_replace(());
-            }
+        if let Some(placement) = &mut self.hyprland_placement {
+            placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
         }
         let now = Instant::now();
         self.position_tracker
@@ -8569,6 +8565,10 @@ impl eframe::App for BarApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "linux")]
+        {
+            self.hyprland_placement = None;
+        }
         #[cfg(windows)]
         self.windows_drag.detach();
         if self.state.settings.dirty_since.is_some() {
