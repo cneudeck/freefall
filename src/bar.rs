@@ -54,6 +54,7 @@ use crate::{
 mod accounts;
 mod history;
 mod planner;
+mod usage;
 #[cfg(any(windows, test))]
 mod windows_corners;
 #[cfg(any(windows, test))]
@@ -626,6 +627,7 @@ pub enum BarAction {
     },
     ClearOverlay,
     RunDiagnostics,
+    RefreshUsage(uuid::Uuid),
     StartSignIn(SignInMethod),
     CancelSignIn,
     SignOut,
@@ -821,6 +823,7 @@ pub struct SettingsEditor {
     pub play_audio: bool,
     pub speaker_device: Option<String>,
     pub speak_labels: bool,
+    usage_reminders: bool,
     pub wake_enabled: bool,
     pub wake_chimes: bool,
     pub wake_threshold: f32,
@@ -889,6 +892,7 @@ impl SettingsEditor {
             play_audio: cfg.play_audio.unwrap_or(false),
             speaker_device: normalize_device_name(cfg.speaker_device.as_deref()),
             speak_labels: cfg.speak_labels.unwrap_or(false),
+            usage_reminders: cfg.usage_reminders.unwrap_or(false),
             wake_enabled: wake.enabled,
             wake_chimes: wake.chimes,
             wake_threshold: wake.threshold,
@@ -1006,6 +1010,7 @@ impl SettingsEditor {
             play_audio: merge_setting(base.play_audio, self.play_audio, false),
             speaker_device,
             speak_labels: merge_setting(base.speak_labels, self.speak_labels, false),
+            usage_reminders: merge_setting(base.usage_reminders, self.usage_reminders, false),
             reasoning_effort: merge_setting(
                 base.reasoning_effort.clone(),
                 self.reasoning_effort.clone(),
@@ -1360,6 +1365,10 @@ enum BarEvent {
     /// Normalized standby microphone level (`0.0..=1.0`) from the wake-word listener.
     WakeMicLevel(f32),
     DiagnosticsReport(Box<ProbeReport>),
+    Usage(
+        uuid::Uuid,
+        Result<crate::usage::Usage, crate::usage::Failure>,
+    ),
     AudioDevices(AudioDeviceList),
     AuthStatus(AuthStatus),
     AccountsChanged(Result<auth::Accounts, String>),
@@ -1449,6 +1458,7 @@ pub struct BarState {
     pub pending_confirm: Option<ConfirmRequest>,
     pub settings: SettingsEditor,
     pub diagnostics: DiagnosticsState,
+    usage: usage::Meter,
     pub update: UpdateUiState,
     pub audio_devices: AudioDeviceList,
     pub audio_devices_loading: bool,
@@ -1520,6 +1530,7 @@ impl BarState {
             pending_confirm: None,
             settings,
             diagnostics: DiagnosticsState::default(),
+            usage: usage::Meter::default(),
             update: UpdateUiState::Idle,
             audio_devices: AudioDeviceList::default(),
             audio_devices_loading: false,
@@ -1586,6 +1597,10 @@ impl BarState {
         let mut prev_wake = self.base_opts.wake_config();
         let prev_mic_device = self.base_opts.mic_device();
 
+        if self.base_opts.loaded_config.usage_reminders != cfg.usage_reminders {
+            self.usage.check_soon();
+            self.usage.dismiss_notice();
+        }
         self.base_opts.apply_config(cfg);
         self.close_to_tray = self.base_opts.close_to_tray();
 
@@ -2016,6 +2031,7 @@ impl BarState {
     }
 
     fn on_session_disconnected(&mut self, was_active: bool) {
+        self.usage.dismiss_notice();
         self.live_planner = None;
         self.planner_status = None;
         self.action_control = ActionControl::Running;
@@ -2061,6 +2077,7 @@ impl BarState {
     }
 
     pub fn sign_out(&mut self) -> BarAction {
+        self.usage = usage::Meter::default();
         self.history.close();
         self.sign_in = SignInUiState::Idle;
         self.forget_current_usage();
@@ -2628,10 +2645,17 @@ impl BarState {
                 self.status_tone = Tone::Error;
                 self.push_log(LogKind::Error, msg);
             }
+            BarEvent::Usage(id, result) => {
+                let remind = self.usage_reminders_active();
+                if let Some(text) = self.usage.finish(id, result, remind, Instant::now()) {
+                    self.push_log(LogKind::Status, text);
+                }
+            }
             BarEvent::AccountsChanged(result) => self.accounts_changed(result),
             BarEvent::AuthStatus(status) => {
                 let signed_out = status.is_signed_out();
                 let expired = status.summary().is_some_and(|s| s.expired);
+                self.usage.identify(&status);
                 self.auth_status = status;
                 if !self.is_active() && !self.sign_in.is_in_progress() {
                     if signed_out
@@ -2697,6 +2721,8 @@ impl BarState {
             BarEvent::SignInSucceeded(summary) => {
                 let label = summary.display_label();
                 self.auth_status = AuthStatus::SignedIn(summary);
+                self.usage.identify(&self.auth_status);
+                self.usage.check_soon();
                 self.sign_in = SignInUiState::Idle;
                 self.forget_current_usage();
                 let msg = format!("Signed in as {label}");
@@ -3828,6 +3854,17 @@ fn spawn_driver(
                             clear_preview(&mut preview).await;
                             emit_session(&events, &repaint, SessionEvent::Cleared);
                         }
+                        BarAction::RefreshUsage(id) => {
+                            while usage_checks.try_join_next().is_some() {}
+                            let accounts = base_opts.accounts.clone();
+                            let cancel = usage_cancel.clone();
+                            let events = events.clone();
+                            let repaint = repaint.clone();
+                            usage_checks.spawn(async move {
+                                let result = crate::usage::fetch(&accounts, &cancel).await;
+                                emit(&events, &repaint, BarEvent::Usage(id, result));
+                            });
+                        }
                         BarAction::RunDiagnostics => {
                             let accounts = base_opts.accounts.clone();
                             let wake_model_dir = base_opts.wake_config().model_dir;
@@ -4136,12 +4173,7 @@ fn spawn_driver(
         }
         stop_active(&mut active).await;
         drop_preview(&mut preview).await;
-        // Let a token refresh underway save its result before the runtime stops.
-        usage_cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(4), async {
-            while usage_checks.join_next().await.is_some() {}
-        })
-        .await;
+        crate::usage::finish_checks(&usage_cancel, &mut usage_checks).await;
     })
 }
 
@@ -4802,6 +4834,9 @@ impl BarApp {
         {
             Self::show_status(ui, status);
         }
+        if self.state.pending_confirm.is_none() && !self.status_needs_attention(now) {
+            self.state.usage.notice(ui, &p, now);
+        }
         self.planner_controls(ui);
         self.pause_controls(ui, false);
         if self.state.sign_in.is_visible() {
@@ -5362,6 +5397,8 @@ impl BarApp {
 
         if self.state.pending_confirm.is_some() {
             self.confirm_banner_ui(ui);
+        } else {
+            self.state.usage.notice(ui, &p, now);
         }
 
         ui.horizontal(|ui| {
@@ -6917,6 +6954,9 @@ impl BarApp {
                 }
             });
 
+        if !in_progress && status.summary().is_some_and(|s| !s.expired) {
+            self.usage_ui(ui, p);
+        }
         if !in_progress {
             ui.horizontal_wrapped(|ui| match &status {
                 AuthStatus::SignedOut { .. } => {
@@ -8827,6 +8867,7 @@ impl eframe::App for BarApp {
             }
         }
         self.drain_events(ctx);
+        self.poll_usage(ctx);
 
         if self.state.base_opts.idle_timeout.is_some()
             && self.state.connection == ConnectionState::Connected

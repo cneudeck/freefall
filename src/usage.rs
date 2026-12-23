@@ -1,9 +1,10 @@
 //! Skydive allowance reported by the account usage endpoint. A trial can have its
 //! own allowance, separate from ordinary Codex usage.
-use crate::auth::{self, Accounts};
+use crate::auth::{self, Accounts, Credentials};
 use reqwest::StatusCode;
 use serde_json::Value;
-use std::fmt;
+use std::{fmt, time::Duration};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage?source=skydive";
@@ -12,10 +13,14 @@ const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage?source=skydi
 pub(crate) struct Window {
     pub used: u8,
     pub label: &'static str,
+    /// Position in the response, stable even when `label` is not.
+    pub slot: &'static str,
+    /// Unix time in seconds.
+    pub reset_at: Option<u64>,
 }
 
 impl Window {
-    fn parse(data: &Value, fallback: &'static str) -> Option<Self> {
+    fn parse(data: &Value, slot: &'static str) -> Option<Self> {
         let used = data["used_percent"].as_f64().filter(|used| *used >= 0.0)?;
         let label = if data["is_trial"].as_bool() == Some(true) {
             "Trial"
@@ -23,12 +28,14 @@ impl Window {
             match data["limit_window_seconds"].as_u64() {
                 Some(18_000) => "5 hours",
                 Some(604_800) => "Weekly",
-                _ => fallback,
+                _ => slot,
             }
         };
         Some(Self {
             used: used.min(100.0).floor() as u8,
             label,
+            slot,
+            reset_at: data["reset_at"].as_u64(),
         })
     }
 }
@@ -37,6 +44,7 @@ impl Window {
 pub(crate) struct Usage {
     pub windows: Vec<Window>,
     pub reached: bool,
+    pub credits: Option<f64>,
 }
 
 impl Usage {
@@ -50,17 +58,26 @@ impl Usage {
             ("secondary_window", "Secondary"),
         ]
         .into_iter()
-        .filter_map(|(key, fallback)| Window::parse(&limits[key], fallback))
+        .filter_map(|(key, slot)| Window::parse(&limits[key], slot))
         .collect();
         let reached = limits["limit_reached"].as_bool() == Some(true);
-        (reached || !windows.is_empty()).then_some(Self { windows, reached })
+        let balance = &data["credits"]["balance"];
+        let credits = balance
+            .as_f64()
+            .or_else(|| balance.as_str()?.trim().parse().ok())
+            .filter(|credits| credits.is_finite() && *credits >= 0.0);
+        (reached || !windows.is_empty()).then_some(Self {
+            windows,
+            reached,
+            credits,
+        })
     }
 }
 
 impl fmt::Display for Usage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut separator = "";
-        for Window { used, label } in &self.windows {
+        for Window { used, label, .. } in &self.windows {
             write!(f, "{separator}{label} {used}% used")?;
             separator = " · ";
         }
@@ -111,10 +128,7 @@ pub(crate) async fn fetch(
     accounts: &Accounts,
     cancel: &CancellationToken,
 ) -> Result<Usage, Failure> {
-    let creds = auth::resolve_for(accounts)
-        .await
-        .map_err(|_| Failure::SignIn)?;
-    let request = async {
+    request_after(auth::resolve_for(accounts), cancel, async |creds| {
         let response = creds
             .client()
             .map_err(|_| Failure::SignIn)?
@@ -127,11 +141,29 @@ pub(crate) async fn fetch(
         }
         let data = response.json().await.map_err(|_| Failure::Request)?;
         Usage::parse(&data).ok_or(Failure::NotReported)
-    };
+    })
+    .await
+}
+
+async fn request_after(
+    resolve: impl Future<Output = anyhow::Result<Credentials>>,
+    cancel: &CancellationToken,
+    request: impl AsyncFnOnce(Credentials) -> Result<Usage, Failure>,
+) -> Result<Usage, Failure> {
+    let creds = resolve.await.map_err(|_| Failure::SignIn)?;
     cancel
-        .run_until_cancelled(request)
+        .run_until_cancelled(request(creds))
         .await
         .unwrap_or(Err(Failure::Request))
+}
+
+/// Let a token refresh underway save its result before the runtime stops.
+pub(crate) async fn finish_checks(cancel: &CancellationToken, checks: &mut JoinSet<()>) {
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(4), async {
+        while checks.join_next().await.is_some() {}
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -190,5 +222,49 @@ mod tests {
             let status = StatusCode::from_u16(status).unwrap();
             assert_eq!(Failure::from_status(status), failure);
         }
+    }
+
+    #[test]
+    fn credits_and_reset_times_are_optional() {
+        let parse = |balance| {
+            Usage::parse(&json!({
+                "rate_limit": {"primary_window": {"used_percent": 1, "reset_at": 1_800_000_000_u64}},
+                "credits": {"balance": balance},
+            }))
+            .unwrap()
+        };
+        assert_eq!(parse(json!("12.5")).credits, Some(12.5));
+        assert_eq!(parse(json!(0)).credits, Some(0.0));
+        for invalid in [json!(null), json!("NaN"), json!("n/a"), json!(-1)] {
+            assert_eq!(parse(invalid).credits, None);
+        }
+        assert_eq!(parse(json!(0)).windows[0].reset_at, Some(1_800_000_000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_the_bar_waits_for_a_token_refresh_but_not_the_request() {
+        let cancel = CancellationToken::new();
+        let mut checks = JoinSet::new();
+        let (saved_tx, saved) = tokio::sync::oneshot::channel();
+        let child = cancel.clone();
+        checks.spawn(async move {
+            let refresh = async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                saved_tx.send(()).unwrap();
+                Ok(Credentials::new("token", None, auth::AuthSource::Env))
+            };
+            let result = request_after(refresh, &child, async |_| std::future::pending().await);
+            assert_eq!(result.await, Err(Failure::Request));
+        });
+        tokio::task::yield_now().await;
+        let started = tokio::time::Instant::now();
+        finish_checks(&cancel, &mut checks).await;
+        assert_eq!(saved.await, Ok(()));
+        assert!(checks.is_empty());
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+
+        checks.spawn(std::future::pending());
+        finish_checks(&cancel, &mut checks).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(6));
     }
 }
