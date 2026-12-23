@@ -97,6 +97,7 @@ pub enum Mode {
     Windows,
     Android,
     Ios,
+    Webos,
 }
 
 impl Mode {
@@ -108,10 +109,16 @@ impl Mode {
         matches!(self, Self::Android | Self::Ios)
     }
 
+    /// True for remote/non-desktop devices (Android, iOS, webOS) where desktop-only
+    /// features like local task memory and desktop overlays do not apply.
+    pub fn is_remote(self) -> bool {
+        matches!(self, Self::Android | Self::Ios | Self::Webos)
+    }
+
     /// True for remote-device targets whose live feed and Skydive ink render in
     /// the floating desktop mirror overlay (e.g. iOS, webOS).
     pub fn uses_mirror_overlay(self) -> bool {
-        matches!(self, Self::Ios)
+        matches!(self, Self::Ios | Self::Webos)
     }
 }
 
@@ -367,6 +374,21 @@ pub struct Options {
     /// Where drawings and replies appear in --mode ios (default: window).
     #[arg(long, value_enum, value_name = "VIEW")]
     ios_view: Option<IosView>,
+    /// LG webOS TV IP/host or WebSocket URL for --mode webos (default: $FREEFALL_WEBOS_URL, webos_url in config, or SSDP auto-discovery).
+    #[arg(long, value_name = "URL")]
+    pub webos_url: Option<String>,
+    /// LG webOS SSAP client pairing key for --mode webos (default: $FREEFALL_WEBOS_KEY, webos_key in config, or saved key store).
+    #[arg(long, value_name = "KEY")]
+    pub webos_key: Option<String>,
+    /// Optional MJPEG stream URL for --mode webos (defaults to ssap://tv/executeOneShot when unset or "off").
+    #[arg(long, value_name = "URL")]
+    pub webos_mjpeg_url: Option<String>,
+    /// Disable on-screen LG webOS TV toast notifications for Skydive text1 replies.
+    #[arg(long)]
+    pub no_webos_toasts: bool,
+    /// Selected paired webOS TV ID (set by the control bar dropdown).
+    #[arg(skip)]
+    pub webos_tv_id: Option<String>,
     /// Internal: show phone frames from stdin.
     #[arg(long, hide = true)]
     pub mirror_window: bool,
@@ -749,8 +771,12 @@ impl Options {
         !self.no_typewriter && (self.typewriter || self.loaded_config.typewriter.unwrap_or(false))
     }
 
+    pub fn webos_toasts_enabled(&self) -> bool {
+        !self.no_webos_toasts && self.loaded_config.webos_toasts.unwrap_or(true)
+    }
+
     pub fn task_memory_enabled(&self) -> bool {
-        if self.mode.is_mobile() || self.no_task_memory {
+        if self.mode.is_remote() || self.no_task_memory {
             false
         } else {
             self.task_memory || self.loaded_config.task_memory.unwrap_or(false)
@@ -904,6 +930,10 @@ impl Options {
             (self.ios_wda_bundle_id.is_some(), "--ios-wda-bundle-id"),
             (self.ios_wda_url.is_some(), "--ios-wda-url"),
             (self.ios_mjpeg_url.is_some(), "--ios-mjpeg-url"),
+            (self.webos_url.is_some(), "--webos-url"),
+            (self.webos_key.is_some(), "--webos-key"),
+            (self.webos_mjpeg_url.is_some(), "--webos-mjpeg-url"),
+            (self.no_webos_toasts, "--no-webos-toasts"),
             (self.monitors.is_some(), "--monitors"),
             (self.typewriter, "--typewriter"),
             (self.no_typewriter, "--no-typewriter"),
@@ -1023,7 +1053,7 @@ impl Options {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            !self.mode.is_mobile() || !(self.task_memory || self.reset_task_memory),
+            !self.mode.is_remote() || !(self.task_memory || self.reset_task_memory),
             "Task memory is available for desktop and sandbox sessions only"
         );
         if self.reset_task_memory {
@@ -2256,6 +2286,10 @@ argv = ["uname", "-sm"]
             ios_usb: None,
             ios_wda_bundle_id: None,
             ios_view: None,
+            webos_url: None,
+            webos_key: None,
+            webos_mjpeg_url: None,
+            webos_toasts: None,
             windows_action_speed: None,
             actions: Actions::default(),
         };

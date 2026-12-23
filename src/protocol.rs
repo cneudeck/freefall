@@ -91,6 +91,9 @@ impl Screen {
             Mode::Ios => {
                 "iOS touchscreen device (single-tap/swipe UI, no macOS menu bar; press home or escape to return to the Home Screen)"
             }
+            Mode::Webos => {
+                "LG webOS TV (Magic Remote pointer and D-pad UI, no macOS menu bar; click targets directly or use arrow keys, enter, escape for Back, home for the webOS Home screen, and text when an on-screen text field is focused)"
+            }
             Mode::Linux if niri.is_some() => {
                 "Linux desktop running Niri. Use Ctrl for app shortcuts such as copy, paste and new tab. Keys go to the focused app. Use hotkey spotlight to open the app launcher, type the application name with text, then press enter. Check the screen for the resulting window"
             }
@@ -159,6 +162,12 @@ impl Screen {
             }
             if opts.mode == Mode::Ios && !text_only {
                 context.push_str(" The user sees drawings over a live view of the phone on their computer, not on the phone itself.");
+            } else if opts.mode == Mode::Webos {
+                if opts.webos_toasts_enabled() {
+                    context.push_str(" The user sees drawings over a live view of the TV on their computer, and brief text1 replies also appear as on-screen toast notifications on the TV.");
+                } else {
+                    context.push_str(" The user sees drawings over a live view of the TV on their computer, not on the TV itself.");
+                }
             }
             if x11_replies {
                 context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
@@ -1360,6 +1369,7 @@ mod tests {
             (Mode::Windows, true, false),
             (Mode::Android, true, false),
             (Mode::Ios, true, false),
+            (Mode::Webos, true, false),
         ] {
             opts.mode = mode;
             opts.set_share_hyprland_bindings(share);
