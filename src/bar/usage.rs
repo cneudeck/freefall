@@ -220,7 +220,7 @@ impl Meter {
     }
 }
 
-fn age_label(age: Duration) -> String {
+pub(super) fn age_label(age: Duration) -> String {
     match age.as_secs() / 60 {
         0 => "just now".into(),
         minutes @ 1..60 => format!("{minutes} min ago"),

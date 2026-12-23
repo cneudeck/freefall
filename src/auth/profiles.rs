@@ -315,6 +315,17 @@ impl Accounts {
         })
     }
 
+    /// Default, then every named profile, each as the current one for `resolve_for`.
+    /// The saved selection is untouched.
+    pub(crate) fn each_profile(&self) -> impl Iterator<Item = Self> + '_ {
+        std::iter::once(None)
+            .chain(self.profiles.iter().cloned().map(Some))
+            .map(|current| Self {
+                current,
+                ..self.clone()
+            })
+    }
+
     pub(crate) fn label(&self) -> &str {
         self.current
             .as_ref()
