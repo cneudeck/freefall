@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "freefall"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -1805,6 +1805,7 @@ dependencies = [
  "rtc",
  "rustfft",
  "rustix 1.1.6",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -1812,6 +1813,7 @@ dependencies = [
  "tempfile",
  "tiny-skia",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "toml",

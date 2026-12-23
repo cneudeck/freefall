@@ -57,6 +57,7 @@ fn page(opts: &Options, screen: Screen) -> String {
         Mode::Windows => "Windows desktop",
         Mode::Android => "Android",
         Mode::Ios => "iOS",
+        Mode::Webos => "webOS TV",
     }
     .to_owned();
     if opts.mode != Mode::Sandbox && screen.ink && opts.has_local_actions() {

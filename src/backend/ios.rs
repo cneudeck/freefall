@@ -1,4 +1,5 @@
 use std::{
+    process::Child,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -48,6 +49,27 @@ pub struct IosConfig {
 impl IosConfig {
     pub fn from_options(opts: &Options) -> Self {
         Self::resolve(opts, |name| std::env::var(name).ok())
+    }
+
+    pub fn has_explicit_wda_url(opts: &Options) -> bool {
+        Self::has_explicit_wda_url_with(opts, |name| std::env::var(name).ok())
+    }
+
+    fn has_explicit_wda_url_with(opts: &Options, env: impl Fn(&str) -> Option<String>) -> bool {
+        opts.ios_wda_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .is_some()
+            || env("FREEFALL_IOS_WDA_URL")
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .is_some()
+            || opts
+                .loaded_config
+                .ios_wda_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .is_some()
     }
 
     fn resolve(opts: &Options, env: impl Fn(&str) -> Option<String>) -> Self {
@@ -101,6 +123,355 @@ pub(crate) fn derive_mjpeg_url(wda_url: &str) -> Option<String> {
     Some(mjpeg.to_string().trim_end_matches('/').to_owned())
 }
 
+/// Owns temporary Linux USB WebDriverAgent helper processes (`runwda`, `iproxy`, `tunnel`)
+/// and terminates them in reverse order when the iOS backend is dropped.
+pub struct UsbWdaGuard {
+    children: Mutex<Vec<Child>>,
+}
+
+impl UsbWdaGuard {
+    #[cfg(any(target_os = "linux", all(unix, test)))]
+    fn new(children: Vec<Child>) -> Self {
+        Self {
+            children: Mutex::new(children),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn push(&self, child: Child) {
+        self.children.lock().unwrap().push(child);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exited_early(&self) -> Option<(usize, std::process::ExitStatus)> {
+        let mut children = self.children.lock().unwrap();
+        for (idx, child) in children.iter_mut().enumerate() {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Some((idx, status));
+            }
+        }
+        None
+    }
+}
+
+impl Drop for UsbWdaGuard {
+    fn drop(&mut self) {
+        let mut children = self.children.lock().unwrap();
+        while let Some(mut child) = children.pop() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Select the installed WebDriverAgent runner bundle ID from `ios apps --list` output.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn select_wda_bundle_id(apps_output: &str, configured: Option<&str>) -> Result<String> {
+    let installed: Vec<&str> = apps_output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|id| id.contains('.'))
+        .collect();
+
+    if let Some(target) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        if installed.is_empty() || installed.contains(&target) {
+            return Ok(target.to_owned());
+        }
+        bail!(
+            "Configured WebDriverAgent bundle ID '{target}' is not installed on the connected iPhone"
+        );
+    }
+
+    if let Some(&runner) = installed.iter().find(|&&id| {
+        let lower = id.to_ascii_lowercase();
+        lower.contains("webdriveragentrunner") && lower.ends_with(".xctrunner")
+    }) {
+        return Ok(runner.to_owned());
+    }
+    if let Some(&runner) = installed
+        .iter()
+        .find(|&&id| id.to_ascii_lowercase().contains("webdriveragent"))
+    {
+        return Ok(runner.to_owned());
+    }
+    bail!(
+        "No WebDriverAgentRunner bundle found on the iPhone. Install a signed WebDriverAgent or set ios_wda_bundle_id."
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn usbmuxd_running() -> bool {
+    use std::os::unix::net::UnixStream;
+    UnixStream::connect("/var/run/usbmuxd").is_ok() || UnixStream::connect("/run/usbmuxd").is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn allocate_loopback_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .context("Failed to allocate local loopback port for iOS forward")?;
+    Ok(listener.local_addr()?.port())
+}
+
+#[cfg(target_os = "linux")]
+fn usb_pair_record_dir() -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local/state"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("freefall").join("go-ios-pair");
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("Failed to create go-ios pair directory ({})", dir.display()))?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    Ok(dir)
+}
+
+#[cfg(target_os = "linux")]
+async fn wda_ready(http: &Client, wda_url: &str, timeout: Duration) -> bool {
+    let Ok(resp) = http
+        .get(format!("{wda_url}/status"))
+        .timeout(timeout)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.json::<Value>()
+        .await
+        .ok()
+        .is_some_and(|v| v["value"]["ready"].as_bool() == Some(true))
+}
+
+async fn wake_device(http: &Client, wda_url: &str) {
+    let _ = http
+        .post(format!("{wda_url}/wda/unlock"))
+        .json(&json!({}))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
+}
+
+#[cfg(target_os = "linux")]
+async fn start_usb_wda(bundle_id: Option<&str>) -> Result<(IosConfig, Arc<UsbWdaGuard>)> {
+    use std::process::{Command, Stdio};
+
+    ensure!(
+        usbmuxd_running(),
+        "usbmuxd is not running (/var/run/usbmuxd). Start usbmuxd (e.g. sudo usbmuxd -f, or enable services.usbmuxd.enable on NixOS)."
+    );
+    let ios_bin = crate::options::executable("ios").context(
+        "Missing 'ios' (go-ios) on PATH for automatic iPhone USB startup. Install go-ios or set ios_wda_url.",
+    )?;
+    let iproxy_bin = crate::options::executable("iproxy").context(
+        "Missing 'iproxy' (libusbmuxd) on PATH for automatic iPhone USB port forwarding. Install libusbmuxd or set ios_wda_url.",
+    )?;
+
+    let apps_out = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(&ios_bin)
+            .args(["apps", "--list"])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .context("Timed out querying apps on the connected iPhone via 'ios apps --list'")?
+    .context("Failed to execute 'ios apps --list'")?;
+    if !apps_out.status.success() {
+        let stderr = String::from_utf8_lossy(&apps_out.stderr);
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("trust") || lower.contains("pair") || lower.contains("invalid host") {
+            bail!(
+                "iPhone is not paired or trusted. Unlock the iPhone, tap Trust, and run 'idevicepair pair'."
+            );
+        }
+        if lower.contains("no device") || lower.contains("not found") {
+            bail!("No iPhone detected over USB. Check the cable and unlock the iPhone.");
+        }
+        bail!(
+            "Failed to list apps on the connected iPhone via go-ios (exit {}).",
+            apps_out.status
+        );
+    }
+    let apps_stdout = String::from_utf8_lossy(&apps_out.stdout);
+    let runner_bundle = select_wda_bundle_id(&apps_stdout, bundle_id)?;
+
+    let pair_dir = usb_pair_record_dir()?;
+    let tunnel_port = allocate_loopback_port()?;
+    let wda_port = allocate_loopback_port()?;
+    let mjpeg_port = allocate_loopback_port()?;
+
+    let guard = Arc::new(UsbWdaGuard::new(Vec::new()));
+
+    // 1. Start userspace iOS 17+ developer tunnel (no root required).
+    let tunnel = Command::new(&ios_bin)
+        .args([
+            "tunnel",
+            "start",
+            "--userspace",
+            &format!("--tunnel-info-port={tunnel_port}"),
+            &format!("--pair-record-path={}", pair_dir.display()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Failed to start go-ios userspace tunnel")?;
+    guard.push(tunnel);
+
+    // Wait for tunnel negotiation.
+    let tunnel_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some((_, status)) = guard.exited_early() {
+            bail!("go-ios userspace tunnel exited unexpectedly ({status})");
+        }
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::process::Command::new(&ios_bin)
+                .args(["tunnel", "ls", &format!("--tunnel-info-port={tunnel_port}")])
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("\"address\"")
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < tunnel_deadline,
+            "Timed out waiting for iOS developer tunnel. Ensure the iPhone is unlocked and Developer Mode is enabled."
+        );
+        sleep(Duration::from_millis(250)).await;
+    }
+
+    // 2. Launch WebDriverAgent on the iPhone via testmanagerd.
+    let runwda = Command::new(&ios_bin)
+        .args([
+            "runwda",
+            &format!("--tunnel-info-port={tunnel_port}"),
+            &format!("--bundleid={runner_bundle}"),
+            &format!("--testrunnerbundleid={runner_bundle}"),
+            "--xctestconfig=WebDriverAgentRunner.xctest",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Failed to launch WebDriverAgent ({runner_bundle}) via go-ios"))?;
+    guard.push(runwda);
+
+    // 3. Forward WDA HTTP (8100) and MJPEG (9100) over USB bound strictly to 127.0.0.1.
+    let iproxy = Command::new(&iproxy_bin)
+        .args([
+            "-s",
+            "127.0.0.1",
+            "-l",
+            &format!("{wda_port}:8100"),
+            &format!("{mjpeg_port}:9100"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Failed to start iproxy USB port forwards")?;
+    guard.push(iproxy);
+
+    let wda_url = format!("http://127.0.0.1:{wda_port}");
+    let mjpeg_url = Some(format!("http://127.0.0.1:{mjpeg_port}"));
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| Client::new());
+
+    let ready_deadline = Instant::now() + Duration::from_secs(25);
+    while !wda_ready(&http, &wda_url, Duration::from_secs(2)).await {
+        if let Some((idx, status)) = guard.exited_early() {
+            let name = match idx {
+                0 => "go-ios tunnel",
+                1 => "WebDriverAgent runner (ios runwda)",
+                _ => "iproxy port forward",
+            };
+            bail!(
+                "{name} exited unexpectedly ({status}). Check that WebDriverAgent is still validly signed and the iPhone is unlocked."
+            );
+        }
+        ensure!(
+            Instant::now() < ready_deadline,
+            "Timed out waiting for WebDriverAgent ({runner_bundle}) to answer on USB forward"
+        );
+        sleep(Duration::from_millis(300)).await;
+    }
+
+    Ok((IosConfig { wda_url, mjpeg_url }, guard))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn start_usb_wda(_bundle_id: Option<&str>) -> Result<(IosConfig, Arc<UsbWdaGuard>)> {
+    bail!(
+        "Automatic iPhone USB WebDriverAgent startup is currently supported on Linux only. Set ios_wda_url instead."
+    );
+}
+
+/// Resolve the iOS WebDriverAgent endpoints, optionally starting the Linux USB
+/// WDA stack automatically and waking the phone screen.
+pub(crate) async fn prepare(opts: &Options) -> Result<(IosConfig, Option<Arc<UsbWdaGuard>>)> {
+    let resolved = IosConfig::from_options(opts);
+    if opts.print_context {
+        return Ok((resolved, None));
+    }
+
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| Client::new());
+
+    let (config, guard) = match opts.ios_usb() {
+        Some(true) => {
+            let (cfg, guard) = start_usb_wda(opts.ios_wda_bundle_id().as_deref()).await?;
+            (cfg, Some(guard))
+        }
+        Some(false) => (resolved, None),
+        None => {
+            if IosConfig::has_explicit_wda_url(opts) {
+                (resolved, None)
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    if wda_ready(&http, &resolved.wda_url, Duration::from_millis(500)).await {
+                        (resolved, None)
+                    } else if usbmuxd_running()
+                        && crate::options::executable("ios").is_some()
+                        && crate::options::executable("iproxy").is_some()
+                    {
+                        let (cfg, guard) =
+                            start_usb_wda(opts.ios_wda_bundle_id().as_deref()).await?;
+                        (cfg, Some(guard))
+                    } else {
+                        (resolved, None)
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    (resolved, None)
+                }
+            }
+        }
+    };
+
+    if !cfg!(test) {
+        wake_device(&http, &config.wda_url).await;
+    }
+    Ok((config, guard))
+}
+
 type LatestFrame = Arc<Mutex<Option<(Vec<u8>, Instant)>>>;
 
 #[derive(Clone)]
@@ -113,14 +484,26 @@ pub struct IosCapture {
     latest_mjpeg: LatestFrame,
     mjpeg_started: Arc<AtomicBool>,
     mirror: Option<Mirror>,
+    _usb_guard: Option<Arc<UsbWdaGuard>>,
 }
 
 impl IosCapture {
+    #[cfg(test)]
     pub fn new(
         config: IosConfig,
         screen: Screen,
         dimensions: Dimensions,
         mirror: Option<Mirror>,
+    ) -> Self {
+        Self::with_usb_guard(config, screen, dimensions, mirror, None)
+    }
+
+    pub fn with_usb_guard(
+        config: IosConfig,
+        screen: Screen,
+        dimensions: Dimensions,
+        mirror: Option<Mirror>,
+        usb_guard: Option<Arc<UsbWdaGuard>>,
     ) -> Self {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(3))
@@ -135,7 +518,12 @@ impl IosCapture {
             latest_mjpeg: Arc::new(Mutex::new(None)),
             mjpeg_started: Arc::new(AtomicBool::new(false)),
             mirror,
+            _usb_guard: usb_guard,
         }
+    }
+
+    pub fn mirror_window_open(&self) -> bool {
+        self.mirror.as_ref().is_some_and(Mirror::is_window_open)
     }
 
     fn ensure_mjpeg_task(&self) {
@@ -825,6 +1213,54 @@ mod tests {
                 mjpeg_url: None,
             }
         );
+    }
+
+    #[test]
+    fn selects_installed_wda_runner_bundle_id() -> Result<()> {
+        let apps = "\
+ai.railbird.railbird.dev Railbird Dev 1.8.7
+ai.railbird.WebDriverAgentRunner.xctrunner WebDriverAgentRunner-Runner 1.0
+com.example.other Other 2.0
+";
+        assert_eq!(
+            select_wda_bundle_id(apps, None)?,
+            "ai.railbird.WebDriverAgentRunner.xctrunner"
+        );
+        assert_eq!(
+            select_wda_bundle_id(apps, Some("ai.railbird.WebDriverAgentRunner.xctrunner"))?,
+            "ai.railbird.WebDriverAgentRunner.xctrunner"
+        );
+        assert!(select_wda_bundle_id(apps, Some("com.missing.WDA.xctrunner")).is_err());
+        assert!(select_wda_bundle_id("com.example.only Other 1.0\n", None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn detects_explicit_wda_url_from_cli_env_or_config() {
+        let mut opts = Options::parse_from(["freefall", "--mode", "ios"]);
+        assert!(!IosConfig::has_explicit_wda_url_with(&opts, |_| None));
+        assert!(IosConfig::has_explicit_wda_url_with(&opts, |k| {
+            (k == "FREEFALL_IOS_WDA_URL").then(|| "http://127.0.0.1:18100".into())
+        }));
+        opts.loaded_config.ios_wda_url = Some("http://10.0.0.5:8100".into());
+        assert!(IosConfig::has_explicit_wda_url_with(&opts, |_| None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usb_wda_guard_terminates_spawned_children_on_drop() -> Result<()> {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "sleep 60"])
+            .spawn()?;
+        let pid = child.id();
+        let guard = UsbWdaGuard::new(vec![child]);
+        drop(guard);
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()?
+            .success();
+        assert!(!alive, "UsbWdaGuard should terminate child PID {pid}");
+        Ok(())
     }
 
     #[tokio::test]

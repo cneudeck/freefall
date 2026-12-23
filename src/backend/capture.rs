@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use super::ios::IosCapture;
 #[cfg(target_os = "linux")]
 use super::portal::{PortalCapture, PortalOpenResult};
+use super::webos::WebosCapture;
 #[cfg(windows)]
 use super::win_capture::{MonitorTarget, WinCapturer};
 use crate::{
@@ -1437,6 +1438,7 @@ pub(crate) enum Source {
     Windows(Monitor),
     Android(Screen, Dimensions),
     Ios(IosCapture),
+    Webos(WebosCapture),
 }
 
 pub(crate) const MAX_BANNER_CHARS: usize = 576;
@@ -1723,6 +1725,14 @@ impl Capture {
             .to_vec())
     }
 
+    pub fn mirror_window_open(&self) -> bool {
+        match &self.source {
+            Source::Ios(ios) => ios.mirror_window_open(),
+            Source::Webos(webos) => webos.mirror_window_open(),
+            _ => false,
+        }
+    }
+
     pub(crate) async fn frame(&self, encoding: FrameEncoding) -> Result<VideoFrame> {
         let target = match &self.source {
             Source::Linux(display) => {
@@ -1890,6 +1900,10 @@ impl Source {
             }
             Self::Ios(ios) => {
                 let frame = ios.frame(banner, encoding).await?;
+                return Ok((!is_stale()).then_some(frame));
+            }
+            Self::Webos(webos) => {
+                let frame = webos.frame(banner, encoding).await?;
                 return Ok((!is_stale()).then_some(frame));
             }
         };

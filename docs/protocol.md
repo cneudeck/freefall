@@ -37,7 +37,18 @@ The signaling endpoint answers any well-formed offer. The service validates the 
 
 Skydive can also reject startup with `rate_limit_exceeded` after ICE connects. Like the Android client, the desktop client treats an `error` before `session.created` as a rejection and reports it immediately. Once the session is established, an `error` alone does not close it.
 
-The platform selects the command vocabulary. The context describes the actual display dimensions, desktop shortcuts, and available ink tools. A question spoken through the microphone needs no `session.input`. An initial text prompt adds a user message with an `input_text` content item. The successful response contains `transport.sdp`. Wait for `session.created` before submitting further instructions.
+`computer.platform` accepts only `macos` and `windows`. In December 2026 `linux`, `ios` and `android` each ended the session with `invalid_value` ("Supported values are macos, windows."). The platform selects the key names and built-in app control instructions that Skydive receives:
+
+| Platform | Modifiers | Named hotkeys |
+| --- | --- | --- |
+| `macos` | `cmd`, `ctrl`, `option`, `shift`, `fn` | `spotlight` |
+| `windows` | `alt`, `ctrl`, `shift`, `win` | none |
+
+Both include the arrow, navigation and editing keys. `computer.keyboard` with `keys` and `symbolic_hotkeys` can only add to these. The service accepted function keys on both platforms, and `show_desktop`, `space_left` and `space_right` on `macos`. It silently dropped `volume_up`, `alt` and `super` on `macos` and every named hotkey on `windows`. Sending shorter lists did not remove any defaults.
+
+Freefall sends `windows` with F1 to F12 for Windows and `macos` for every other device. For those devices, the context says that the built-in instructions describe macOS and gives the device's own controls (`src/platform.rs`, or `SkydivePrompts.kt` in the Android app).
+
+The context describes the actual display dimensions, desktop shortcuts, and available ink tools. A question spoken through the microphone needs no `session.input`. An initial text prompt adds a user message with an `input_text` content item. The successful response contains `transport.sdp`. Wait for `session.created` before submitting further instructions.
 
 `--context` extends `session.context` independently of the initial user message. On Hyprland, the client automatically adds described Super shortcuts from the running Hyprland instance to that same field (disable with `--no-hyprland-bindings` or `"hyprland_bindings": false` in `session.json`). In a live test, a request to toggle a scratchpad elicited `hold cmd`, `hold option`, `press t`, `release` for the advertised Super+Alt+T binding.
 

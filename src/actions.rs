@@ -331,6 +331,7 @@ mod tests {
             (Mode::Sandbox, true, false),
             (Mode::Android, true, false),
             (Mode::Ios, true, false),
+            (Mode::Webos, true, false),
         ] {
             opts.mode = mode;
             let mut screen = SCREEN;

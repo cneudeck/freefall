@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.17.0" date="2026-12-23">
+      <description>
+        <p>Controls LG webOS TVs, starts iPhone control over USB on Linux, lets you pick the target from the control bar, and shows phones and TVs in a floating live view that you can open before connecting.</p>
+      </description>
+    </release>
     <release version="0.16.0" date="2026-12-23">
       <description>
         <p>Shows your Skydive usage, adds local task history, a clearer control bar and Android custom instructions, gives Windows users more control over desktop actions, and fixes multi-monitor and typing problems on Hyprland and KDE.</p>

@@ -23,6 +23,7 @@ use crate::config::PlannerMode;
 #[cfg(not(windows))]
 use crate::options::ydotool_socket;
 use crate::options::{Mode, Options, chrome, executable};
+use crate::platform;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Screen {
@@ -87,25 +88,10 @@ impl Screen {
         niri: Option<&str>,
         x11_replies: bool,
     ) -> Value {
-        let platform = match opts.mode {
-            Mode::Android => "Android touchscreen device (single-tap/swipe UI, no macOS menu bar)",
-            Mode::Ios => {
-                "iOS touchscreen device (single-tap/swipe UI, no macOS menu bar; press home or escape to return to the Home Screen)"
-            }
-            Mode::Linux if niri.is_some() => {
-                "Linux desktop running Niri. Use Ctrl for app shortcuts such as copy, paste and new tab. Keys go to the focused app. Use hotkey spotlight to open the app launcher, type the application name with text, then press enter. Check the screen for the resulting window"
-            }
-            Mode::Linux => {
-                "Linux desktop. Use Ctrl for app shortcuts such as copy, paste and new tab. The cmd key is the Super key and triggers window manager shortcuts only, for example switching workspaces. To open an installed application, use hotkey spotlight to open the app launcher, type the application name with text, then press enter. Check the screen for the resulting window"
-            }
-            Mode::Windows => {
-                "Windows desktop. Use Ctrl for app shortcuts such as copy, paste, select all and new tab, and Alt+F4 to close windows. The cmd key is the Windows key and opens Start or triggers Windows shortcuts such as Win+D. To open an installed application, use hotkey spotlight to open Start search, type the application name with text, then press enter. Check the screen for the resulting window"
-            }
-            Mode::Sandbox => "Linux desktop",
-        };
+        let device = platform::instructions(opts.mode, niri.is_some());
         let (w, h) = (self.width, self.height);
         let mut context = format!(
-            "You are controlling a {w}x{h} {platform}. Click coordinates are in image pixels (0..{w}, 0..{h}). There is no macOS menu bar. When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
+            "You are controlling a {w}x{h} {device} Click coordinates are in image pixels (0..{w}, 0..{h}). When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
         );
         let directed = opts.planner_enabled();
         if directed {
@@ -161,11 +147,14 @@ impl Screen {
             context.push_str(bindings);
         }
         let mut computer = json!({
-            "platform": "macos",
+            "platform": platform::profile(opts.mode),
             "command_extensions": ["hangup"],
             "reasoning_effort": opts.reasoning_effort(),
             "timing": {"sleep_mode":"relative","client_monotonic":true,"client_action_freshness":true},
         });
+        if let Some(keyboard) = platform::extra_keys(opts.mode) {
+            computer["keyboard"] = keyboard;
+        }
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
             let text_only = opts.ios_text_only();
@@ -180,6 +169,12 @@ impl Screen {
             }
             if opts.mode == Mode::Ios && !text_only {
                 context.push_str(" The user sees drawings over a live view of the phone on their computer, not on the phone itself.");
+            } else if opts.mode == Mode::Webos {
+                if !directed && opts.webos_toasts_enabled() {
+                    context.push_str(" The user sees drawings over a live view of the TV on their computer, and brief text1 replies also appear as on-screen toast notifications on the TV.");
+                } else {
+                    context.push_str(" The user sees drawings over a live view of the TV on their computer, not on the TV itself.");
+                }
             }
             if x11_replies {
                 context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
@@ -1384,6 +1379,7 @@ mod tests {
             (Mode::Windows, true, false),
             (Mode::Android, true, false),
             (Mode::Ios, true, false),
+            (Mode::Webos, true, false),
         ] {
             opts.mode = mode;
             opts.set_share_hyprland_bindings(share);
@@ -1541,9 +1537,35 @@ mod tests {
             .to_owned();
         assert!(
             win_ctx.contains("Windows desktop")
-                && win_ctx.contains("hotkey spotlight")
-                && win_ctx.contains("Start search")
+                && win_ctx.contains("press win to open Start search")
         );
+    }
+
+    #[test]
+    fn platform_profile_matches_the_device_instructions() {
+        let screen = Screen {
+            width: 540,
+            height: 1170,
+            ink: false,
+        };
+        for (mode, profile) in [
+            ("linux", "macos"),
+            ("sandbox", "macos"),
+            ("android", "macos"),
+            ("ios", "macos"),
+            ("webos", "macos"),
+            ("windows", "windows"),
+        ] {
+            let session = screen.session(&Options::parse_from(["freefall", "--mode", mode]));
+            assert_eq!(session["computer"]["platform"], profile, "{mode}");
+            let context = session["context"].as_str().unwrap();
+            // The Windows profile has no spotlight hotkey but accepts function keys.
+            let windows = mode == "windows";
+            assert_eq!(context.contains("not a Mac"), !windows, "{mode}");
+            assert!(!windows || !context.contains("spotlight"));
+            let keys = session["computer"]["keyboard"]["keys"].as_array();
+            assert_eq!(keys.is_some_and(|k| k.contains(&json!("f4"))), windows);
+        }
     }
 
     #[test]

@@ -127,7 +127,10 @@ enum HeldInput<'a> {
 
 impl Windows {
     pub(super) fn has_holds(&self) -> bool {
-        !self.buttons.is_empty() || !self.modifiers.is_empty() || !self.pending_keys.is_empty()
+        !self.buttons.is_empty()
+            || !self.modifiers.is_empty()
+            || !self.held_keys.is_empty()
+            || !self.pending_keys.is_empty()
     }
 
     pub fn new(monitor: Monitor) -> Self {
@@ -1196,6 +1199,7 @@ mod tests {
         let w = EnigoKey::Other(u32::from(b'W'));
         let two = EnigoKey::Other(u32::from(b'2'));
         assert_eq!(win.held_keys, [two]);
+        assert!(win.has_holds());
         win.execute("computer.release", &Value::Null).await?;
         assert_eq!(
             win.key_events.unwrap(),

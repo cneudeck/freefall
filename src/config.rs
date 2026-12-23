@@ -296,7 +296,19 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ios_mjpeg_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ios_usb: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ios_wda_bundle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ios_view: Option<IosView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webos_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webos_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webos_mjpeg_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webos_toasts: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_action_speed: Option<ActionSpeed>,
     #[serde(skip_serializing_if = "Actions::is_empty")]
@@ -701,7 +713,13 @@ mod tests {
             rtc_http_proxy: Some("127.0.0.1:8080".into()),
             ios_wda_url: Some("http://127.0.0.1:8100".into()),
             ios_mjpeg_url: Some("off".into()),
+            ios_usb: Some(true),
+            ios_wda_bundle_id: Some("ai.railbird.WebDriverAgentRunner.xctrunner".into()),
             ios_view: Some(IosView::Text),
+            webos_url: Some("192.168.0.67".into()),
+            webos_key: Some("test-key".into()),
+            webos_mjpeg_url: Some("off".into()),
+            webos_toasts: Some(false),
             windows_action_speed: Some(ActionSpeed::Balanced),
             actions: Actions::default(),
         };
