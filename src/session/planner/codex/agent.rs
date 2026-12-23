@@ -27,7 +27,7 @@ pub async fn prepare_planner(opts: &Options, trace: &Trace) -> Result<String> {
     let input = json!([{"type":"text","text":task.to_string()}]);
     let brief = timeout(Duration::from_secs(180), async {
         let mut agent = Agent::start(&config, PREPARE).await?;
-        agent.turn(input, None, trace).await
+        agent.turn(&config, input, None, trace).await
     })
     .await
     .context("Planner preparation timed out")??;
@@ -131,15 +131,21 @@ impl Agent {
         }
     }
 
-    async fn turn(&mut self, input: Value, schema: Option<Value>, trace: &Trace) -> Result<String> {
-        let response = self
-            .request(
-                "turn/start",
-                json!({
-                    "threadId":self.thread, "input":input, "outputSchema":schema, "effort":"low"
-                }),
-            )
-            .await?;
+    async fn turn(
+        &mut self,
+        config: &PlannerConfig,
+        input: Value,
+        schema: Option<Value>,
+        trace: &Trace,
+    ) -> Result<String> {
+        let mut params = json!({
+            "threadId":self.thread, "input":input, "outputSchema":schema,
+            "effort":config.reasoning_effort
+        });
+        if let Some(tier) = config.request_service_tier() {
+            params["serviceTier"] = json!(tier);
+        }
+        let response = self.request("turn/start", params).await?;
         let turn = response["turn"]["id"]
             .as_str()
             .context("Missing Codex turn ID")?;
@@ -195,7 +201,7 @@ impl Agent {
             {"type":"image","url":format!("data:image/jpeg;base64,{}",BASE64_STANDARD.encode(jpeg))}
         ]);
         let output = agent
-            .turn(input, Some(decision_schema(&tools)), trace)
+            .turn(config, input, Some(decision_schema(&tools)), trace)
             .await?;
         decision(&output, &tools)
     }
@@ -230,12 +236,13 @@ fn decision_schema(tools: &[Tool]) -> Value {
         .join("\n");
     json!({
         "type":"object", "additionalProperties":false,
-        "required":["tool","memory","text","queue"],
+        "required":["tool","memory","text","queue","routine"],
         "properties":{
             "tool":{"type":"string","enum":tools,"description":descriptions},
             "memory":{"type":"string","description":"Factual task brief, at most 1600 characters."},
             "text":{"type":"string","description":"A single line of at most 480 characters. Empty for wait_for_update and update_queue."},
-            "queue":{"type":"array","items":{"type":"string"},"description":format!("For set_plan or update_queue give 1 to {MAX_QUEUE} short-term orders with an action, target and visible checkpoint, each a single line up to {MAX_ITEM} characters. Otherwise empty.")}
+            "queue":{"type":"array","items":{"type":"string"},"description":format!("For set_plan or update_queue give 1 to {MAX_QUEUE} short-term orders with an action, target and visible checkpoint, each a single line up to {MAX_ITEM} characters. Otherwise empty.")},
+            "routine":{"type":"array","items":{"type":"string"},"description":format!("For set_plan or update_queue give up to {MAX_ROUTINE} repeatable upkeep items Skydive loops between and after queue items, each a single line up to {MAX_ITEM} characters. For update_queue, empty keeps the current routine. Otherwise empty.")}
         }
     })
 }
@@ -247,19 +254,24 @@ fn decision(text: &str, tools: &[Tool]) -> Result<Call> {
         tool: Tool,
         memory: String,
         text: String,
+        #[serde(default)]
         queue: Vec<String>,
+        #[serde(default)]
+        routine: Vec<String>,
     }
     let Decision {
         tool,
         memory,
         text,
         queue,
+        routine,
     } = serde_json::from_str(text).context("Invalid planner decision")?;
     ensure!(tools.contains(&tool), "Unavailable planner decision");
     let args = Arguments {
         memory,
         text,
         queue: (!queue.is_empty()).then_some(queue),
+        routine,
     };
     Call::validated(tool, args, vec![])
 }
@@ -333,10 +345,18 @@ END
         let trace = Trace::open(Some(&path))?;
         timeout(Duration::from_secs(5), async {
             let mut agent = Agent::initialize(worker, &config, "Test").await?;
-            assert_eq!(agent.turn(json!([]), None, &trace).await?, "first answer");
+            assert_eq!(
+                agent.turn(&config, json!([]), None, &trace).await?,
+                "first answer"
+            );
             assert!(
                 agent
-                    .turn(json!([]), Some(decision_schema(&[Tool::SetPlan])), &trace)
+                    .turn(
+                        &config,
+                        json!([]),
+                        Some(decision_schema(&[Tool::SetPlan])),
+                        &trace,
+                    )
                     .await
                     .is_err()
             );

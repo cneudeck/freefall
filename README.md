@@ -525,6 +525,8 @@ Type corrections or answer the parent in the same box. A correction puts Skydive
 
 Change **Review every** in the pane while connected. Clicking the interval beside **Pause** also opens the pane in the bar. Choose a preset or enter 5–3600 seconds. Both interfaces save your preference. The default is 15 seconds. Skydive reports can bring a review forward to five seconds after the last review started. Turn off earlier reviews to keep a fixed interval.
 
+In Continuous mode the parent can also give Skydive a short routine of repeatable work. If Skydive stops acting for two seconds, Freefall reminds it of that routine without another parent turn. Change this with `--planner-nudge SECONDS` or `nudge_seconds` under `[planner]`, or use 0 to turn it off.
+
 For a temporary change, type `/planner interval 30` and `/planner reports off` during a session. Use `/planner reports on` to restore earlier reviews. Typed corrections always request an immediate review.
 
 To watch the exchange, start Freefall with `--trace session.jsonl`. From the checkout, run the following in another terminal.
@@ -535,7 +537,7 @@ tail -n +1 -F session.jsonl | python3 scripts/planner-trace.py --reviews
 
 Use `python3 scripts/planner-trace.py session.jsonl` afterward for just the messages, receipts and Skydive reports. Add `--reviews` to see silent decisions, review latency and tool activity. Receipts confirm delivery. Check the screen or a report to verify progress. Keep the file and terminal output private.
 
-To compare a planner run with a solo run, use `python3 scripts/planner-trace.py --stats session.jsonl`. Each session produces one JSON line with the longest input gap, messages sent and acknowledged, and the number of inputs completed during reviews. Input APM counts successful clicks, drags, keypresses and holds per minute across the recorded session, including connection and teardown. Repeated inputs can count even if they had no effect in the application.
+To compare a planner run with a solo run, use `python3 scripts/planner-trace.py --stats session.jsonl`. Each session produces one JSON line with the longest input gap, the share of time spent in input gaps over two seconds (`idle_percent`), reminders sent, messages sent and acknowledged, and the number of inputs completed during reviews. Input APM counts successful clicks, drags, keypresses and holds per minute across the recorded session, including connection and teardown. Repeated inputs can count even if they had no effect in the application.
 
 <details>
 <summary><strong>Planner configuration and data sharing</strong></summary>
@@ -550,6 +552,7 @@ tools = "limited" # or "full" for unrestricted local Codex
 model = "gpt-6.3-astra"
 interval_seconds = 15
 review_on_report = true
+nudge_seconds = 2 # Continuous mode only. 0 turns reminders off
 use_audio_settings = false
 reasoning_effort = "low"
 service_tier = "fast"
