@@ -107,6 +107,12 @@ impl Mode {
     pub fn is_mobile(self) -> bool {
         matches!(self, Self::Android | Self::Ios)
     }
+
+    /// True for remote-device targets whose live feed and Skydive ink render in
+    /// the floating desktop mirror overlay (e.g. iOS, webOS).
+    pub fn uses_mirror_overlay(self) -> bool {
+        matches!(self, Self::Ios)
+    }
 }
 
 /// Which monitor(s) a desktop session shares (X11, Hyprland, or Umbriel on Linux, or Windows).
@@ -352,6 +358,12 @@ pub struct Options {
     /// Optional WebDriverAgent MJPEG stream URL for --mode ios (defaults to port 9100 when --ios-wda-url uses port 8100; pass "off" to force /screenshot).
     #[arg(long, value_name = "URL")]
     pub ios_mjpeg_url: Option<String>,
+    /// Start WebDriverAgent and USB port forwards automatically on Linux for --mode ios.
+    #[arg(long)]
+    pub ios_usb: bool,
+    /// Optional WebDriverAgent runner bundle ID for Linux USB auto-start (auto-detected if omitted).
+    #[arg(long, value_name = "BUNDLE_ID")]
+    pub ios_wda_bundle_id: Option<String>,
     /// Where drawings and replies appear in --mode ios (default: window).
     #[arg(long, value_enum, value_name = "VIEW")]
     ios_view: Option<IosView>,
@@ -702,6 +714,23 @@ impl Options {
             .unwrap_or_default()
     }
 
+    pub fn ios_usb(&self) -> Option<bool> {
+        if self.ios_usb {
+            Some(true)
+        } else {
+            self.loaded_config.ios_usb
+        }
+    }
+
+    pub fn ios_wda_bundle_id(&self) -> Option<String> {
+        self.ios_wda_bundle_id
+            .clone()
+            .or_else(|| std::env::var("FREEFALL_IOS_WDA_BUNDLE_ID").ok())
+            .or_else(|| self.loaded_config.ios_wda_bundle_id.clone())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
     pub(crate) fn can_pause_actions(&self) -> bool {
         self.bar && self.mode == Mode::Windows
     }
@@ -871,6 +900,10 @@ impl Options {
             (self.no_hyprland_bindings, "--no-hyprland-bindings"),
             (self.portal_input.is_some(), "--portal-input"),
             (self.ios_view.is_some(), "--ios-view"),
+            (self.ios_usb, "--ios-usb"),
+            (self.ios_wda_bundle_id.is_some(), "--ios-wda-bundle-id"),
+            (self.ios_wda_url.is_some(), "--ios-wda-url"),
+            (self.ios_mjpeg_url.is_some(), "--ios-mjpeg-url"),
             (self.monitors.is_some(), "--monitors"),
             (self.typewriter, "--typewriter"),
             (self.no_typewriter, "--no-typewriter"),
@@ -2220,6 +2253,8 @@ argv = ["uname", "-sm"]
             rtc_http_proxy: None,
             ios_wda_url: None,
             ios_mjpeg_url: None,
+            ios_usb: None,
+            ios_wda_bundle_id: None,
             ios_view: None,
             windows_action_speed: None,
             actions: Actions::default(),

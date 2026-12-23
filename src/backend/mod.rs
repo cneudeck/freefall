@@ -45,7 +45,7 @@ use crate::{
 use android::Android;
 pub use capture::{Capture, OutputTransform};
 use capture::{Compositor, Monitor, Source, current_compositor};
-use ios::{Ios, IosCapture, IosConfig};
+use ios::{Ios, IosCapture};
 use linux::Linux;
 use windows::Windows;
 
@@ -275,7 +275,7 @@ impl Backend {
             Mode::Ios => {
                 let dimensions = Arc::new(RwLock::new((0, 0)));
                 let screen = ios::SCREEN;
-                let config = IosConfig::from_options(opts);
+                let (config, usb_guard) = ios::prepare(opts).await?;
                 let (mirror, renderer) = if !opts.overlay() {
                     (None, None)
                 } else if opts.ios_text_only() {
@@ -284,11 +284,12 @@ impl Backend {
                     let (mirror, renderer) = Mirror::open(screen, !opts.print_context)?;
                     (Some(mirror), Some(renderer))
                 };
-                let capture = Capture::new(Source::Ios(IosCapture::new(
+                let capture = Capture::new(Source::Ios(IosCapture::with_usb_guard(
                     config.clone(),
                     screen,
                     dimensions.clone(),
                     mirror,
+                    usb_guard,
                 )));
                 let input = Input::Ios(Ios::new(config, dimensions));
                 (screen, capture, renderer, input)
@@ -315,6 +316,10 @@ impl Backend {
             linux.check_input()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn mirror_window_open(&self) -> bool {
+        self.capture.mirror_window_open()
     }
 
     pub(crate) async fn restore_display(&mut self) -> Result<()> {

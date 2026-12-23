@@ -1723,6 +1723,13 @@ impl Capture {
             .to_vec())
     }
 
+    pub fn mirror_window_open(&self) -> bool {
+        match &self.source {
+            Source::Ios(ios) => ios.mirror_window_open(),
+            _ => false,
+        }
+    }
+
     pub(crate) async fn frame(&self, encoding: FrameEncoding) -> Result<VideoFrame> {
         let target = match &self.source {
             Source::Linux(display) => {

@@ -2,6 +2,16 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Control bar target selector dropdown in the expanded header so desktop sessions (`Linux` / `Windows`) can switch to `iPhone` (and future remote mirror targets) while disconnected without relaunching from the terminal.
+- Automatic Linux USB WebDriverAgent startup and teardown for `--mode ios` (`--ios-usb`, `ios_usb`, `--ios-wda-bundle-id`, `ios_wda_bundle_id`, plus **Settings → General → Phone link / WDA bundle ID / WDA URL / MJPEG URL**): detects an installed `WebDriverAgentRunner` bundle, starts a userspace `go-ios` tunnel, launches `runwda`, forwards ports `8100`/`9100` to `127.0.0.1` via `iproxy`, wakes the phone on connect, and tears down all helpers on disconnect.
+- Offline **Live view** preview in the control bar for remote mirror targets (`--mode ios`), letting you inspect what Skydive sees and test/clear/hide ink before starting a metered session, with seamless zero-restart handoff into **Connect**.
+
+### Changed
+- Upgraded the remote live-view mirror window (`freefall-mirror`) into a frameless, always-on-top floating overlay supporting both portrait phone and 16:9 landscape TV feeds, with a live status/FPS HUD bar, **Pinned** toggle, **Compact / Large / Fit** size presets, resize grip, and automatic Hyprland floating, workspace pinning, and bottom-right corner placement.
+
 ## [0.16.0]
 
 ### Added
