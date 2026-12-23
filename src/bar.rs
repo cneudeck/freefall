@@ -5603,7 +5603,15 @@ impl BarApp {
         } else {
             hint
         };
-        let resp = button(ui, &label, tint, lead, true, ButtonSpec::GHOST).on_hover_text(hint);
+        let lead_width = if matches!(lead, Lead::None) {
+            0.0
+        } else {
+            LEAD_SIZE + LEAD_GAP
+        };
+        let spec = ButtonSpec::GHOST;
+        let room = ui.available_width() - lead_width - spec.pad * 2.0;
+        let label = elide_to_width(ui, &label, spec.font, room)?;
+        let resp = button(ui, &label, tint, lead, true, spec).on_hover_text(hint);
         if resp.clicked() {
             self.state.settings.tab = SettingsTab::Account;
             self.set_pane(ui.ctx(), Some(BarPane::Settings));
@@ -5873,23 +5881,27 @@ impl BarApp {
             let (status, color) = self.header_status();
             let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 3.0, color);
-            let mut drag_left = ui
-                .label(RichText::new(status).size(12.0).color(color))
-                .on_hover_text(if self.state.local_input {
-                    "Desktop actions resume after you stop using the mouse and keyboard"
-                } else {
-                    self.mode_badge()
-                })
-                .rect
-                .right();
             let targets = self.state.available_target_modes();
+            let mut drag_left = dot.right();
+            // When idle the status is only the mode, which the target dropdown already shows.
+            if targets.is_empty() || status != self.mode_badge() {
+                drag_left = ui
+                    .label(RichText::new(status).size(12.0).color(color))
+                    .on_hover_text(if self.state.local_input {
+                        "Desktop actions resume after you stop using the mouse and keyboard"
+                    } else {
+                        self.mode_badge()
+                    })
+                    .rect
+                    .right();
+            }
             if !targets.is_empty() {
                 let mut selected = self.state.base_opts.mode;
                 let idle = !self.state.is_active();
                 let combo = ui
                     .add_enabled_ui(idle, |ui| {
                         egui::ComboBox::from_id_salt("bar_target_mode")
-                            .width(96.0)
+                            .width(80.0)
                             .selected_text(
                                 RichText::new(target_mode_label(selected))
                                     .size(12.0)
@@ -8871,6 +8883,30 @@ impl ButtonSpec {
 
 const LEAD_SIZE: f32 = 7.0;
 const LEAD_GAP: f32 = 6.0;
+
+/// Shorten `text` with an ellipsis to fit `width`, or `None` when too little of it would show.
+fn elide_to_width(ui: &egui::Ui, text: &str, font: f32, width: f32) -> Option<String> {
+    const MIN_CHARS: usize = 4;
+    let fits = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(
+                text.to_owned(),
+                FontId::proportional(font),
+                Color32::PLACEHOLDER,
+            )
+            .size()
+            .x
+            <= width
+    };
+    if fits(text) {
+        return Some(text.to_owned());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    (MIN_CHARS..chars.len())
+        .rev()
+        .map(|len| format!("{}…", chars[..len].iter().collect::<String>()))
+        .find(|short| fits(short))
+}
 
 fn button(
     ui: &mut egui::Ui,
@@ -14101,6 +14137,98 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn expanded_header_items_do_not_overlap() {
+        type Setup = fn(&mut BarApp);
+        let states: [(&str, Setup); 4] = [
+            ("idle", |_| {}),
+            ("wake", |app| {
+                app.state.wake_word = true;
+                app.state.wake_ready = true;
+            }),
+            ("connecting", |app| {
+                app.state.connection = ConnectionState::Connecting;
+            }),
+            ("connected", |app| {
+                app.state.connection = ConnectionState::Connected;
+            }),
+        ];
+        let host = if cfg!(windows) { "windows" } else { "linux" };
+        let email = "a.fairly.long.name@example.com";
+        for (mode, target) in [
+            (host, if cfg!(windows) { "Windows" } else { "Linux" }),
+            ("ios", "iPhone"),
+        ] {
+            for (name, setup) in states {
+                let ctx = egui::Context::default();
+                crate::fonts::install(&ctx);
+                let opts = Options::parse_from(["freefall", "--bar", "--mode", mode]);
+                let (mut app, _rx) = test_bar_app(&ctx, opts);
+                configure_visuals(&ctx, &app.palette);
+                app.state.expanded = true;
+                app.state.auth_status = AuthStatus::SignedIn(AccountSummary {
+                    source: AuthSource::FreefallAuth(PathBuf::from("/tmp/auth.json")),
+                    email: Some(email.into()),
+                    plan: Some("pro".into()),
+                    account_id: Some("acct_1".into()),
+                    can_sign_out: true,
+                    needs_refresh: false,
+                    expired: false,
+                });
+                setup(&mut app);
+                let size = Vec2::new(app.target_bar_width(), 400.0);
+                let mut run = || {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let frame = Frame::new().inner_margin(Margin::symmetric(14, 9));
+                        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                            app.expanded_ui(ui, &ctx, Instant::now());
+                        });
+                    });
+                    out.textures_delta.clear();
+                    out.shapes
+                };
+                run();
+                let header: Vec<(String, egui::Rect)> = run()
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) => Some((
+                            text.galley.job.text.clone(),
+                            text.galley.rect.translate(text.pos.to_vec2()),
+                        )),
+                        _ => None,
+                    })
+                    .filter(|(text, rect)| !text.is_empty() && rect.center().y < 42.0)
+                    .collect();
+
+                assert_eq!(
+                    header.iter().filter(|(text, _)| text == target).count(),
+                    1,
+                    "{mode} {name}: {header:?}"
+                );
+                assert!(!header.iter().any(|(text, _)| text == "iOS"));
+                if name == "idle" {
+                    assert!(
+                        header.iter().any(|(text, _)| text.starts_with("a.fairly")),
+                        "{mode} {name}: {header:?}"
+                    );
+                }
+                for (i, (a, a_rect)) in header.iter().enumerate() {
+                    for (b, b_rect) in &header[i + 1..] {
+                        assert!(
+                            !a_rect.expand2(Vec2::new(3.0, 0.0)).intersects(*b_rect),
+                            "{mode} {name}: {a:?} {a_rect:?} overlaps {b:?} {b_rect:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
