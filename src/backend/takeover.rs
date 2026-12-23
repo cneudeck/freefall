@@ -1,17 +1,32 @@
 //! Give the person at the computer priority over queued desktop actions.
 //! The clock on an action is its first arrival, never its dequeue time.
 use std::{
+    fmt,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
-#[cfg(any(windows, test))]
-use std::time::Duration;
-use tokio::sync::Notify;
+use anyhow::Result;
+use futures_util::FutureExt;
+use tokio::{
+    sync::Notify,
+    time::{sleep, timeout},
+};
 
 #[cfg(windows)]
 pub(crate) mod win32;
+
+/// The command was refused before any of its input reached the desktop.
+#[derive(Debug)]
+pub(crate) struct LocalInput;
+
+impl fmt::Display for LocalInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Local input took priority")
+    }
+}
+
+impl std::error::Error for LocalInput {}
 
 #[derive(Default)]
 struct State {
@@ -39,8 +54,43 @@ impl Takeover {
     }
 
     fn permits(&self, received: Instant) -> bool {
+        self.pause_left(received).is_none()
+    }
+
+    fn pause_left(&self, at: Instant) -> Option<Duration> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.buttons == 0 && state.resume_at.is_none_or(|at| received >= at)
+        if state.buttons != 0 {
+            return Some(Duration::from_millis(50));
+        }
+        state
+            .resume_at
+            .and_then(|resume| resume.checked_duration_since(at))
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Approving a command is local input too. Wait for it to go quiet and return
+    /// when control came back, or `None` if the person kept working past `limit`.
+    /// Call this only with no inputs held, because it discards pending releases.
+    pub(crate) async fn settled(&self, limit: Duration) -> Option<Instant> {
+        timeout(limit, async {
+            loop {
+                // Activity after this drain leaves a new notification behind.
+                let _ = self.release.notified().now_or_never();
+                let now = Instant::now();
+                match self.pause_left(now) {
+                    None => return now,
+                    Some(left) => sleep(left).await,
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
+    #[cfg(windows)]
+    fn holding(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.buttons != 0
     }
 }
 
@@ -55,10 +105,10 @@ impl Permit {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        if let Some((guard, received)) = &self.0 {
-            ensure!(guard.permits(*received), "Local input took priority");
+        match &self.0 {
+            Some((guard, received)) if !guard.permits(*received) => Err(LocalInput.into()),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -81,6 +131,22 @@ mod tests {
         assert!(ticket(2999).check().is_err());
         assert!(ticket(3000).check().is_ok());
         assert!(Permit::default().check().is_ok());
+    }
+
+    #[tokio::test]
+    async fn settling_waits_for_quiet_and_discards_the_old_notification() {
+        let guard = Takeover::default();
+        let grace = Duration::from_millis(40);
+        let start = Instant::now();
+        guard.activity(start, grace, 1, 0);
+        assert!(guard.settled(grace).await.is_none());
+        guard.activity(Instant::now(), grace, 0, 1);
+        let at = guard.settled(Duration::from_secs(5)).await.unwrap();
+        assert!(at >= start + grace && guard.permits(at));
+        assert!(guard.release.notified().now_or_never().is_none());
+        guard.activity(Instant::now(), grace, 0, 0);
+        assert!(!guard.permits(at));
+        assert!(guard.release.notified().now_or_never().is_some());
     }
 
     #[test]

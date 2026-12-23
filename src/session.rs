@@ -43,6 +43,7 @@ pub enum ConnectionState {
 }
 
 pub const DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+const APPROVAL_SETTLE_LIMIT: Duration = Duration::from_secs(10);
 const CAPTURE_RETRY_BASE: Duration = Duration::from_millis(150);
 const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(1);
 const CAPTURE_OUTAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1229,6 +1230,7 @@ impl Session<'_> {
     ) -> Result<()> {
         let mut executed = HashSet::new();
         let mut streaming = HashMap::new();
+        let mut approved: Option<Instant> = None;
         let mut steered = false;
         loop {
             let command = tokio::select! {
@@ -1386,6 +1388,12 @@ impl Session<'_> {
                             };
                             if res.is_err() {
                                 batch_denied = true;
+                            } else if let Some(guard) = &self.takeover {
+                                // The approving click must not reject the work it approved,
+                                // so later commands count from when control came back.
+                                let limit =
+                                    self.opts.loaded_config.input_grace() + APPROVAL_SETTLE_LIMIT;
+                                approved = guard.settled(limit).await.or(approved);
                             }
                             if let Some(planner) = &self.planner
                                 && planner.confirmation_finished(res.is_ok())
@@ -1408,6 +1416,7 @@ impl Session<'_> {
                                     result = backend.execute_command(cmd) => result,
                                 }
                             } else {
+                                let started = approved.map_or(started, |at| at.max(started));
                                 let permit = Permit::new(self.takeover.as_ref(), started);
                                 backend.execute_with_permit(cmd, permit).await
                             }
@@ -3633,6 +3642,77 @@ mod tests {
         drop(tx);
         session.commands(&mut backend, rx, false).await?;
         assert!(backend.modifiers().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn approving_with_the_mouse_does_not_reject_the_approved_work() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        backend.use_desktop_input_for_tests();
+        let (mut session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+        let guard = Arc::new(Takeover::default());
+        session.takeover = Some(guard.clone());
+        session.freshness.record_delivery(0);
+        let grace = Duration::from_millis(50);
+        let start = Instant::now();
+        let batch = |seq, updates| Command::RemoteBatch {
+            received: start,
+            seq,
+            ingress: Some(0),
+            directive: None,
+            event: json!({"type":"computer.commands", "updates":updates}),
+        };
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(batch(1, json!([
+            {"op":"ready","command_id":"ask","command":{"type":"computer.confirm","title":"Go?"}},
+            {"op":"ready","command_id":"click","command":{"type":"computer.click","x":1,"y":1}},
+            {"op":"ready","command_id":"wait","command":{"type":"computer.wait","ms":1}}
+        ])))
+        .await?;
+        tx.send(batch(
+            2,
+            json!([
+                {"op":"ready","command_id":"hold","command":{"type":"computer.hold","key":"ctrl"}}
+            ]),
+        ))
+        .await?;
+        drop(tx);
+        let person = async {
+            while !session.confirm.has_pending() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            guard.activity(Instant::now(), grace, 1, 0);
+            guard.activity(Instant::now(), grace, 0, 1);
+            session.confirm.resolve(None, true);
+            Ok(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(session.commands(&mut backend, rx, true), person)
+        })
+        .await??;
+        assert!(start.elapsed() >= grace);
+        for expected in [3, 1] {
+            let results = next_command_results(&mut peer).await?;
+            assert_eq!(results.len(), expected);
+            assert!(results.iter().all(|r| r["status"] == "succeeded"));
+        }
+        assert_eq!(backend.modifiers(), ["ctrl"]);
+
+        guard.activity(Instant::now(), grace, 0, 0);
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(batch(
+            3,
+            json!([
+                {"op":"ready","command_id":"old","command":{"type":"computer.click","x":1,"y":1}}
+            ]),
+        ))
+        .await?;
+        drop(tx);
+        session.commands(&mut backend, rx, true).await?;
+        let results = next_command_results(&mut peer).await?;
+        assert_eq!(results[0]["status"], "failed");
         Ok(())
     }
 
