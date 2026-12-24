@@ -29,7 +29,6 @@ use ashpd::desktop::{
         Stream as PortalStream,
     },
 };
-use futures_util::StreamExt;
 use image::RgbaImage;
 use pipewire::{
     channel as pw_channel,
@@ -1422,6 +1421,66 @@ impl EisActor {
     }
 }
 
+// reis 0.7.1's Tokio stream can clear readiness and return Pending without
+// registering a waker if a read yields no complete message. Always loop back
+// through readable() in that case, including for stale readiness (zero bytes).
+async fn read_eis_message(
+    socket: &tokio::io::unix::AsyncFd<ei::Context>,
+) -> Result<reis::PendingRequestResult<ei::Event>> {
+    loop {
+        if let Some(message) = socket.get_ref().pending_event() {
+            return Ok(message);
+        }
+        let mut ready = socket.readable().await?;
+        ready.get_inner().read()?; // drains the socket to WouldBlock
+        ready.clear_ready();
+    }
+}
+
+struct EisEvents {
+    socket: tokio::io::unix::AsyncFd<ei::Context>,
+    converter: reis::event::EiEventConverter,
+}
+
+impl EisEvents {
+    async fn connect(context: ei::Context) -> Result<Self> {
+        // SAFETY: the context owns its UnixStream and keeps its fd stable
+        // for the lifetime of the registration.
+        let socket = unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(context, tokio::io::Interest::READABLE)
+        }
+        .map_err(std::io::Error::from)?;
+        let mut handshake =
+            reis::handshake::EiHandshaker::new("freefall", ei::handshake::ContextType::Sender);
+        loop {
+            let event = match read_eis_message(&socket).await? {
+                reis::PendingRequestResult::Request(event) => event,
+                reis::PendingRequestResult::ParseError(err) => return Err(err.into()),
+                reis::PendingRequestResult::InvalidObject(id) => {
+                    bail!("invalid handshake object {id}")
+                }
+            };
+            if let Some(response) = handshake.handle_event(event)? {
+                let converter = reis::event::EiEventConverter::new(socket.get_ref(), response);
+                return Ok(Self { socket, converter });
+            }
+        }
+    }
+
+    async fn next(&mut self) -> Result<EiEvent> {
+        loop {
+            if let Some(event) = self.converter.next_event() {
+                return Ok(event);
+            }
+            match read_eis_message(&self.socket).await? {
+                reis::PendingRequestResult::Request(event) => self.converter.handle_event(event)?,
+                reis::PendingRequestResult::ParseError(err) => return Err(err.into()),
+                reis::PendingRequestResult::InvalidObject(_) => continue,
+            }
+        }
+    }
+}
+
 async fn run_eis_actor(
     eis_fd: OwnedFd,
     grants: PortalGrants,
@@ -1435,13 +1494,11 @@ async fn run_eis_actor(
         stream.set_nonblocking(true)?;
         let context =
             ei::Context::new(stream).map_err(|e| anyhow!("Failed to create EIS context: {e}"))?;
-        let (connection, mut events) = timeout(
-            Duration::from_secs(3),
-            context.handshake_tokio("freefall", ei::handshake::ContextType::Sender),
-        )
-        .await
-        .context("EIS handshake timed out")?
-        .map_err(|e| anyhow!("EIS handshake failed: {e}"))?;
+        let mut events = timeout(Duration::from_secs(3), EisEvents::connect(context))
+            .await
+            .context("EIS handshake timed out")?
+            .context("EIS handshake failed")?;
+        let connection = events.converter.connection().clone();
 
         let mut actor = EisActor {
             connection,
@@ -1465,14 +1522,8 @@ async fn run_eis_actor(
             let Ok(next) = tokio::time::timeout_at(deadline, events.next()).await else {
                 break;
             };
-            match next {
-                Some(Ok(ev)) => {
-                    if !actor.handle_event(ev)? {
-                        bail!("EIS server disconnected during device discovery");
-                    }
-                }
-                Some(Err(e)) => bail!("EIS protocol error: {e}"),
-                None => bail!("EIS connection closed during device discovery"),
+            if !actor.handle_event(next.context("EIS protocol error")?)? {
+                bail!("EIS server disconnected during device discovery");
             }
         }
         let missing =
@@ -1505,12 +1556,12 @@ async fn run_eis_actor(
         tokio::select! {
             ev = events.next() => {
                 match ev {
-                    Some(Ok(ev)) => {
+                    Ok(ev) => {
                         if !actor.handle_event(ev).unwrap_or(false) {
                             break;
                         }
                     }
-                    _ => break,
+                    Err(_) => break,
                 }
             }
             cmd = rx.recv() => {
@@ -2236,6 +2287,88 @@ fn _assert_fd_trait(fd: &OwnedFd) -> i32 {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn eis_discovery_rearms_after_partial_seat_message() -> Result<()> {
+        use reis::{PendingRequestResult::Request, eis, handshake::EisHandshaker};
+        use rustix::io::ioctl_fionread;
+        use tokio::task::{LocalSet, spawn_local, yield_now};
+
+        let local = LocalSet::new();
+        let scenario = async {
+            let (mut client, mut peer) = UnixStream::pair()?;
+            let server = eis::Context::new(peer.try_clone()?)?;
+            let mut handshake = EisHandshaker::new(&server, 1);
+            let (_tx, rx) = mpsc::channel(1);
+            let (ready_tx, ready) = oneshot::channel();
+            spawn_local(run_eis_actor(
+                client.try_clone()?.into(),
+                PortalGrants {
+                    pointer: true,
+                    keyboard: true,
+                },
+                None,
+                StreamGeometry::default(),
+                rx,
+                ready_tx,
+            ));
+
+            while server.read()? == 0 {
+                yield_now().await;
+            }
+            let connection = loop {
+                let Some(Request(request)) = server.pending_request() else {
+                    bail!("incomplete handshake");
+                };
+                if let Some(response) = handshake.handle_request(request)? {
+                    break response.connection;
+                }
+            };
+            let seat = connection.seat(1);
+            seat.capability(1, "ei_pointer_absolute");
+            seat.capability(2, "ei_button");
+            seat.capability(4, "ei_keyboard");
+            server.flush()?;
+            while ioctl_fionread(&client)? != 0 {
+                yield_now().await;
+            }
+            seat.done();
+            server.flush()?;
+
+            // On this single-threaded runtime the actor cannot read until we yield.
+            // Replay the server's batch with the last byte of seat.done held back.
+            let mut batch = vec![0; ioctl_fionread(&client)? as usize];
+            client.read_exact(&mut batch)?;
+            let last = batch.pop().unwrap();
+            peer.write_all(&batch)?;
+            while ioctl_fionread(&client)? != 0 {
+                yield_now().await;
+            }
+            peer.write_all(&[last])?;
+
+            while server.read()? == 0 {
+                yield_now().await;
+            }
+            assert!(matches!(
+                server.pending_request(),
+                Some(Request(eis::Request::Seat(
+                    _,
+                    eis::seat::Request::Bind { capabilities: 7 }
+                )))
+            ));
+            let device = seat.device(1);
+            device.device_type(eis::device::DeviceType::Virtual);
+            device.interface::<eis::PointerAbsolute>(1);
+            device.interface::<eis::Button>(1);
+            device.interface::<eis::Keyboard>(1);
+            device.region(0, 0, 800, 600, 1.0);
+            device.done();
+            device.resumed(2);
+            server.flush()?;
+            ready.await?
+        };
+        timeout(Duration::from_secs(1), local.run_until(scenario)).await?
+    }
 
     #[test]
     fn copy_video_frame_handles_bgra_bgrx_rgb_and_padded_stride() -> Result<()> {
