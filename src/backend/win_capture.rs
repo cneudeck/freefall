@@ -1656,6 +1656,56 @@ mod platform {
     }
 
     #[test]
+    #[ignore = "offline benchmark, captures desktop pixels in memory only"]
+    fn phase2_windows_capture() -> Result<()> {
+        use crate::backend::capture::scale_screen;
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let monitors = Monitor::list_windows_sync()?;
+        ensure!(!monitors.is_empty(), "No displays");
+        for monitor in monitors {
+            let (x, y, w, h) = monitor.rect;
+            let screen = scale_screen(w, h)?;
+            let target = MonitorTarget {
+                id: monitor.id,
+                offset: (x, y),
+                dimensions: (w, h),
+            };
+            let mut capture = WinCapturer::new(target, Some(monitor.device_name));
+            let mut times = Vec::new();
+            let mut dxgi = 0;
+            let mut gdi = 0;
+            for i in 0..65 {
+                let start = std::time::Instant::now();
+                let raw = capture.capture_frame(screen, None, FrameEncoding::NativeRaw)?;
+                let elapsed = start.elapsed();
+                assert_eq!(raw.dimensions, (w, h));
+                if i >= 5 {
+                    times.push(elapsed.as_secs_f64() * 1000.0);
+                    dxgi += usize::from(capture.active_backend == ActiveBackend::Dxgi);
+                    gdi += usize::from(capture.active_backend == ActiveBackend::Gdi);
+                }
+                std::thread::sleep(
+                    std::time::Duration::from_millis(100).saturating_sub(start.elapsed()),
+                );
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "capture {w}x{h} -> {}x{} dxgi={dxgi} gdi={gdi} xcap={} p50={:.2}ms p95={:.2}ms over100ms={}",
+                screen.width,
+                screen.height,
+                60 - dxgi - gdi,
+                times[29],
+                times[56],
+                times.iter().filter(|&&t| t > 100.0).count()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires an interactive Windows desktop, captures frames in memory only"]
     fn windows_desktop_capture_smoke() -> Result<()> {
         use crate::backend::capture::scale_screen;

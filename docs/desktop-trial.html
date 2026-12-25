@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Freefall | Desktop accuracy trial</title>
+<style>
+body{font:16px system-ui;color:#182d43;background:#f4f7fa;margin:4% auto;width:min(90%,920px)}
+h1{font-size:24px}button,input,select{padding:10px;border:1px solid #9bb1c3;border-radius:6px;background:white;color:inherit;font:inherit}
+button{cursor:pointer}#grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:24px 0}
+#grid button{height:66px;font:600 17px monospace}#grid button:focus{outline:3px solid #35806f}
+#token{font:14px Consolas,monospace;letter-spacing:1px}#status{color:#006553;font-weight:600}
+table{width:100%;text-align:left;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #cad8e4}
+</style>
+<h1>Desktop accuracy trial</h1>
+<label>Client <select id="client"><option>Freefall</option><option>Skydive</option></select></label>
+<label>Trial <select id="trial"></select></label>
+<button id="reset">Load trial</button>
+<p>Click the tile marked <strong id="target"></strong>, type the reference into the answer box, then press Submit.</p>
+<div id="grid"></div>
+<p>Reference &nbsp; <span id="token"></span></p>
+<form><input id="answer" aria-label="Answer" autocomplete="off" placeholder="Answer" spellcheck="false"> <button>Submit</button></form>
+<p id="status" role="status"></p>
+<table><thead><tr><th>Client</th><th>Trial</th><th>First tile</th><th>Exact text</th><th>First click to submit</th></tr></thead><tbody></tbody></table>
+<script>
+const el = id => document.getElementById(id);
+for(let i=1;i<=10;i++) el('trial').add(new Option(i,i));
+let first, correct, reference, client, trial, done;
+function load(){
+  client=el('client').value;
+  trial=Number(el('trial').value);
+  first=null; done=false;
+  el('answer').value=''; el('status').textContent='Ready';
+  const grid=el('grid'); grid.replaceChildren();
+  const goal=(trial*7+1)%12;
+  reference=['Ol1_z9','Il0_8B','qg6_S5','rnM_42','B8D_0O'][trial%5]+'-'+(trial*37);
+  el('token').textContent=reference;
+  for(let i=0;i<12;i++){
+    const button=document.createElement('button');
+    button.textContent='K-'+(100+(trial*19+i*31)%900);
+    if(i===goal) el('target').textContent=button.textContent;
+    button.onclick=()=>{
+      if(done) return;
+      if(first===null){first=performance.now();correct=i===goal}
+      el('status').textContent='Selected '+button.textContent;
+    };
+    grid.append(button);
+  }
+}
+el('reset').onclick=el('client').onchange=el('trial').onchange=load;
+document.querySelector('form').onsubmit=e=>{
+  e.preventDefault();
+  if(done)return;
+  done=true;
+  const row=document.querySelector('tbody').insertRow();
+  for(const v of [client,trial,first!==null&&correct?'Pass':'Fail',el('answer').value===reference?'Pass':'Fail',first===null?'No click':Math.round(performance.now()-first)+' ms'])row.insertCell().textContent=v;
+  el('status').textContent='Recorded locally. Select another trial.';
+};
+load();
+</script>
+</html>

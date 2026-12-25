@@ -924,6 +924,66 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "offline benchmark using generated thin strokes"]
+    fn phase2_codec() -> Result<()> {
+        let mut codec = FrameEncoder::new()?;
+        let mut decoder = openh264::decoder::Decoder::new()?;
+        let mut times = Vec::new();
+        let mut squared_error = 0.0;
+        let mut pixels = 0usize;
+        let mut missed = 0usize;
+        let mut strokes = 0usize;
+        let mut decoded = 0;
+        for i in 0..65 {
+            // Scrolling rows of 1-3 px strokes over a dark background.
+            let mut rgb = vec![20u8; 1280 * 720 * 3];
+            for (n, pixel) in rgb.chunks_exact_mut(3).enumerate() {
+                let x = n % 1280;
+                let y = (n / 1280 + i * 3) % 720;
+                if y % 20 < 12 && x % 9 < 1 + (x / 9 + y / 20) % 3 && x % 100 < 75 {
+                    pixel.fill(235);
+                }
+            }
+            let packet = VideoFrame::rgb24(1280, 720, rgb.clone())?.to_wire_bytes()?;
+            let start = std::time::Instant::now();
+            let encoded = codec.encode_packet(packet)?;
+            let elapsed = start.elapsed();
+            if i >= 5 {
+                times.push(elapsed.as_secs_f64() * 1000.0);
+            }
+            if encoded.is_empty() {
+                continue;
+            }
+            let Some(pic) = decoder.decode(&encoded)? else {
+                continue;
+            };
+            if i < 5 {
+                continue;
+            }
+            decoded += 1;
+            assert_eq!(pic.dimensions(), (1280, 720));
+            for (n, pixel) in rgb.chunks_exact(3).enumerate() {
+                let actual = pic.y()[n / 1280 * pic.strides().0 + n % 1280];
+                let expected = 16.0 + f64::from(pixel[0]) * 219.0 / 255.0;
+                squared_error += (expected - f64::from(actual)).powi(2);
+                pixels += 1;
+                if pixel[0] == 235 {
+                    strokes += 1;
+                    missed += usize::from(actual < 128);
+                }
+            }
+        }
+        assert!(decoded > 0);
+        times.sort_by(f64::total_cmp);
+        let psnr = 10.0 * (255.0_f64.powi(2) * pixels as f64 / squared_error).log10();
+        println!(
+            "encode p50={:.2}ms p95={:.2}ms decoded={decoded}/60 luma_psnr={psnr:.2}dB missed_strokes={missed}/{strokes}",
+            times[29], times[56]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn wide_desktop_jpeg_encodes_and_decodes_on_one_track() -> Result<()> {
         use image::{Rgb, RgbImage, codecs::jpeg::JpegEncoder};
         let source = RgbImage::from_fn(1846, 720, |x, y| {
