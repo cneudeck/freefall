@@ -741,6 +741,7 @@ mod tests {
                     "workspace".into(),
                     "10".into(),
                 ],
+                input: true,
             },
         );
 

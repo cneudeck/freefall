@@ -2432,6 +2432,7 @@ argv = ["uname", "-sm"]
             crate::actions::Action {
                 description: "Show OS".into(),
                 argv: vec!["uname".into()],
+                input: false,
             },
         );
 

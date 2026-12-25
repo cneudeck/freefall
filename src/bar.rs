@@ -1192,12 +1192,25 @@ impl SettingsEditor {
         let description = self.action_description.trim().to_owned();
         let argv = parse_argv(&self.action_argv)?;
         let mut candidate = self.actions.clone();
+        // The editor has no control for `input`, so keep what the config file says.
+        let input = self
+            .editing_action
+            .as_ref()
+            .and_then(|prev| candidate.entries().get(prev))
+            .is_some_and(|action| action.input);
         if let Some(prev) = &self.editing_action
             && prev != &name
         {
             candidate.remove(prev);
         }
-        candidate.insert(name, Action { description, argv });
+        candidate.insert(
+            name,
+            Action {
+                description,
+                argv,
+                input,
+            },
+        );
         candidate.validate()?;
         self.actions = candidate;
         self.editing_action = None;
@@ -11414,6 +11427,13 @@ mod tests {
         assert_eq!(editor.actions.len(), 1);
         assert!(editor.actions.entries().contains_key("wave"));
         assert!(!editor.actions.entries().contains_key("greet"));
+
+        editor.actions = serde_json::from_value(
+            serde_json::json!({"wave":{"description":"Say","argv":["say"],"input":true}}),
+        )?;
+        editor.begin_edit_action("wave");
+        editor.commit_action_draft()?;
+        assert!(editor.actions.entries()["wave"].input);
 
         assert!(editor.remove_action("wave"));
         assert!(editor.actions.is_empty());

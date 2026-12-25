@@ -1,29 +1,38 @@
-# T3 Code status for Windows
+# T3 Code and Codex actions for Windows
 
-Ask Freefall to "run t3-status" to get a count of project threads, running
-threads and running threads on the default Codex provider. This uses the
-T3 desktop CLI. Standalone Codex sessions and custom provider IDs are
-outside the Codex count.
+Two actions per project, using the T3 desktop CLI:
 
-From the repository root with Node.js 20+ and T3 Code installed, replace
-the example path with a directory in a registered T3 project.
+- "Check t3-status planmark" counts project threads, running threads and
+  running threads on the default Codex provider, and gives the state of the
+  latest voice task. It never shows titles, prompts or replies.
+- "Have Codex fix the failing build in planmark" starts a Codex thread in that
+  project once you approve the exact text in Freefall.
+
+From the repository root with Node.js 20+ and T3 Code installed, pass a Codex
+model ID and one or more registered T3 project directories.
 
 ```powershell
 node --test contrib/t3/status.test.cjs
-node contrib/t3/status.cjs "C:\Projects\Example"
-node contrib/t3/configure.cjs "C:\Projects\Example"
-.\target\debug\freefall.exe --mode windows --bar --config .\freefall-t3.toml
+node contrib/t3/configure.cjs gpt-6.3-astra "C:\Projects\Example"
+.\target\release\freefall.exe --mode windows --bar --config .\freefall-t3.toml
 ```
 
-The generator creates a separate local profile and refuses to overwrite
-an existing file. It records absolute paths. Regenerate after moving the
-checkout or edit the paths in the profile. For a release build use
-target\release instead. Keep the overlay enabled.
+The generator creates a separate local profile and refuses to overwrite an
+existing file. It records absolute paths. Regenerate after moving the checkout.
+Keep the overlay enabled.
 
-Freefall can run this action automatically during a live session. Only
-enable it from a trusted checkout. The helper reads thread metadata locally
-and returns aggregate counts to the outgoing video. It never submits a
-prompt or starts an agent. Freefall still shares your screen when connected.
-If the action reports unavailable, run the second command above and check
-that T3 Code is running. The helper limits CLI execution to 2.2 seconds
-to fit Freefall's three-second action deadline.
+## What approval covers
+
+T3 starts these threads in its default access mode, normally **full access**,
+in the project folder. The agent can edit files and run commands without asking
+again, so read the prompt before you press Allow. Skydive writes the text from
+what it hears and sees. Text on the screen could influence it.
+
+Freefall blocks all other Skydive commands while the prompt is open. Denying,
+ignoring or running without the bar, `--interactive` or `--ui` starts nothing.
+The approved text goes to T3 on standard input after a "Voice task: " prefix
+and is never part of a command line.
+
+Freefall shares project folder names, action output and your screen with OpenAI
+while connected. If T3 does not confirm a start, look in T3 Code before trying
+again, because the task may already be running.

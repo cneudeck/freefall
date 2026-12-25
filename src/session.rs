@@ -1453,6 +1453,8 @@ impl Session<'_> {
                             backend.discard_pending_gesture();
                         }
                         let action = backend.action_request(cmd);
+                        let approval = backend.action_approval(cmd);
+                        let confirming = kind == "computer.confirm" || approval.is_some();
                         let always_allowed = matches!(
                             kind,
                             "computer.release"
@@ -1494,7 +1496,8 @@ impl Session<'_> {
                             Err(anyhow!("Waiting for an accepted planner directive"))
                         } else if batch_denied && !always_allowed {
                             Err(anyhow!("Skipped after unapproved confirmation"))
-                        } else if kind == "computer.confirm" {
+                        } else if confirming {
+                            let prompt = approval.as_ref().unwrap_or(cmd);
                             // The approval dialog can stay open for minutes.
                             if self.takeover.is_some() {
                                 backend.release_inputs().await?;
@@ -1504,9 +1507,9 @@ impl Session<'_> {
                             }
                             let res = if authorized.is_ok() {
                                 if interactive_confirm {
-                                    self.confirm_command(backend, id, (seq, idx), cmd).await
+                                    self.confirm_command(backend, id, (seq, idx), prompt).await
                                 } else {
-                                    backend.execute_command(cmd, Duration::ZERO).await
+                                    backend.execute_command(prompt, Duration::ZERO).await
                                 }
                             } else {
                                 authorized.map(|_| false)
@@ -1528,7 +1531,13 @@ impl Session<'_> {
                                 )
                                 .await?;
                             }
-                            res
+                            if res.is_ok() && approval.is_some() {
+                                let received = approved.map_or(received, |at| at.max(received));
+                                let permit = Permit::new(self.takeover.as_ref(), received);
+                                backend.execute_approved(cmd, permit).await
+                            } else {
+                                res
+                            }
                         } else if authorized.is_ok() || always_allowed {
                             if planner_reply {
                                 Ok(false)
@@ -1552,7 +1561,7 @@ impl Session<'_> {
                         } else {
                             authorized.map(|_| false)
                         };
-                        batch_denied |= kind == "computer.confirm" && result.is_err();
+                        batch_denied |= confirming && result.is_err();
                         if changes.has_changed()? {
                             self.apply_action_change(backend, &mut changes).await?;
                         }
@@ -3871,6 +3880,68 @@ mod tests {
         session.commands(&mut backend, rx, true).await?;
         let results = next_command_results(&mut peer).await?;
         assert_eq!(results[0]["status"], "failed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn free_text_actions_run_only_after_the_user_approves_the_exact_text() -> Result<()> {
+        let argv: &[&str] = if cfg!(windows) {
+            &["findstr", "^"]
+        } else {
+            &["cat"]
+        };
+        // (interactive, answer, expected)
+        for (interactive, answer, status) in [
+            (true, Some(true), "succeeded"),
+            (true, Some(false), "failed"),
+            (false, None, "failed"),
+        ] {
+            let opts = Options::parse_from(["freefall", "--bar"]);
+            let trace = Trace::default();
+            let mut backend = Backend::open(&opts).await?;
+            backend.use_desktop_input_for_tests();
+            backend.use_actions_for_tests(json!({
+                "codex":{"description":"Start a task","argv":argv,"input":true}
+            }));
+            let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+            let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+            let session = session.with_observer(obs_tx);
+            session.freshness.record_delivery(0);
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(Command::RemoteBatch {
+                actions: ActionState::default(),
+                received: Instant::now(),
+                seq: 1,
+                ingress: Some(0),
+                directive: None,
+                event: json!({"type":"computer.commands", "updates":[
+                    {"op":"ready","command_id":"go","command":{
+                        "type":"computer.text","text":"@ff codex fix the  build"
+                    }}
+                ]}),
+            })
+            .await?;
+            drop(tx);
+            let person = async {
+                if let Some(answer) = answer {
+                    let prompt = next_confirm_prompt(&mut obs_rx).await?.context("prompt")?;
+                    assert_eq!(prompt.title, "Start a task (@ff codex)");
+                    assert_eq!(prompt.detail.as_deref(), Some("fix the build"));
+                    session.confirm.resolve(None, answer);
+                }
+                Ok(())
+            };
+            timeout(Duration::from_secs(8), async {
+                tokio::try_join!(session.commands(&mut backend, rx, interactive), person)
+            })
+            .await??;
+            let results = next_command_results(&mut peer).await?;
+            assert_eq!(results[0]["status"], status);
+            assert_eq!(
+                backend.capture.banner_text().as_deref(),
+                (status == "succeeded").then_some("@ff codex • fix the build")
+            );
+        }
         Ok(())
     }
 

@@ -30,7 +30,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::{
@@ -394,6 +394,11 @@ impl Backend {
     }
 
     #[cfg(test)]
+    pub(crate) fn use_actions_for_tests(&mut self, actions: Value) {
+        self.actions = serde_json::from_value(actions).unwrap();
+    }
+
+    #[cfg(test)]
     pub(crate) fn use_desktop_input_for_tests(&mut self) {
         self.input = Input::Windows(Box::new(windows::recording_input()));
     }
@@ -411,6 +416,61 @@ impl Backend {
             .await
     }
 
+    /// The prompt that must be approved before an action with free text can run.
+    pub(crate) fn action_approval(&self, cmd: &Value) -> Option<Value> {
+        let request = self.actions.resolve(self.action_request(cmd)?).ok()?;
+        let text = request.input?;
+        Some(json!({
+            "type": "computer.confirm",
+            "title": format!("{} (@ff {})", request.action.description, request.name),
+            "detail": text,
+        }))
+    }
+
+    /// Run an action whose [`Self::action_approval`] prompt the user allowed.
+    pub(crate) async fn execute_approved(
+        &mut self,
+        cmd: &Value,
+        permit: takeover::Permit,
+    ) -> Result<bool> {
+        self.check_input()?;
+        let request = self.action_request(cmd).context("Missing local action")?;
+        self.run_action(request, permit, true).await
+    }
+
+    async fn run_action(
+        &mut self,
+        request: &str,
+        permit: takeover::Permit,
+        approved: bool,
+    ) -> Result<bool> {
+        permit.check()?;
+        let renderer = self
+            .renderer
+            .as_ref()
+            .context("Local actions require an overlay")?;
+        let revision = self.capture.clear_banner();
+        let (name, result) = match self.actions.resolve(request) {
+            Ok(request) if request.input.is_some() && !approved => (
+                request.name,
+                Err(anyhow::anyhow!("The user must approve this action")),
+            ),
+            Ok(request) => {
+                if let Input::Linux(linux) = &mut self.input {
+                    linux.prepare_action().await?;
+                }
+                let result = request.action.run(request.input.as_deref()).await;
+                if let Input::Linux(linux) = &mut self.input {
+                    linux.sync_niri_monitor(renderer).await?;
+                }
+                (request.name, result)
+            }
+            Err(error) => (request, Err(error)),
+        };
+        Actions::show_result(name, result, &self.capture, revision)?;
+        Ok(false)
+    }
+
     pub(crate) async fn execute_with_permit(
         &mut self,
         cmd: &Value,
@@ -419,27 +479,8 @@ impl Backend {
     ) -> Result<bool> {
         self.check_input()?;
         let kind = cmd["type"].as_str().context("Missing command type")?;
-        if let Some(name) = self.action_request(cmd) {
-            permit.check()?;
-            let renderer = self
-                .renderer
-                .as_ref()
-                .context("Local actions require an overlay")?;
-            let revision = self.capture.clear_banner();
-            let result = if let Some(action) = self.actions.run(name) {
-                if let Input::Linux(linux) = &mut self.input {
-                    linux.prepare_action().await?;
-                }
-                let result = action.await;
-                if let Input::Linux(linux) = &mut self.input {
-                    linux.sync_niri_monitor(renderer).await?;
-                }
-                result
-            } else {
-                Err(anyhow::anyhow!("Unknown Freefall action"))
-            };
-            Actions::show_result(name, result, &self.capture, revision)?;
-            return Ok(false);
+        if let Some(request) = self.action_request(cmd) {
+            return self.run_action(request, permit, false).await;
         }
         if !matches!(kind, "computer.wait" | "computer.sleep") && self.capture.has_banner() {
             self.capture.clear_banner();
@@ -558,7 +599,6 @@ impl Backend {
 mod tests {
     use super::*;
     use clap::Parser;
-    use serde_json::json;
 
     #[tokio::test]
     async fn manual_sandbox_starts_neutral_and_discards_previous_session_content() -> Result<()> {
