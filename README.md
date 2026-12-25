@@ -395,6 +395,8 @@ cargo build --release --locked --bin freefall --bin freefall-rtc
 
 Keep `freefall-rtc.exe` next to `freefall.exe`. Run `.\target\release\freefall.exe --list-displays` to check monitor names and indices. Try `.\target\release\freefall.exe --mode windows --demo --monitors 1` to test the overlay without opening a session.
 
+Capture is scaled to 720 lines. Set `FREEFALL_CAPTURE_HEIGHT` to an even number up to `1080` to send sharper text from larger displays. This is experimental and untested against the live service. Capture keeps the display awake while a session or live view runs.
+
 The following optional tests require an interactive desktop, a speaker, and an installed Windows voice. They capture frames in memory, send silence to the speaker, and synthesize speech into a temporary WAV. They do not use the microphone or connect to Skydive.
 
 ```powershell

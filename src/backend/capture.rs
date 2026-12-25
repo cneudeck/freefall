@@ -281,18 +281,40 @@ fn detect_compositor(env: DisplayEnv<'_>) -> Compositor {
 }
 
 pub(crate) fn scale_screen(width: u32, height: u32) -> Result<Screen> {
+    scale_screen_to(width, height, 720)
+}
+
+/// `FREEFALL_CAPTURE_HEIGHT` opts Windows capture into more than 720 lines.
+pub(crate) fn windows_screen(width: u32, height: u32) -> Result<Screen> {
+    let lines = match env_string("FREEFALL_CAPTURE_HEIGHT") {
+        Some(value) => parse_capture_height(&value)?,
+        None => 720,
+    };
+    // Never upscale beyond what 720 lines already did.
+    scale_screen_to(width, height, lines.min((height & !1).max(720)))
+}
+
+fn parse_capture_height(value: &str) -> Result<u32> {
+    value
+        .parse()
+        .ok()
+        .filter(|lines: &u32| (720..=1080).contains(lines) && lines.is_multiple_of(2))
+        .context("FREEFALL_CAPTURE_HEIGHT must be an even number from 720 to 1080")
+}
+
+fn scale_screen_to(width: u32, height: u32, lines: u32) -> Result<Screen> {
     ensure!(
         (1..=65536).contains(&width) && (1..=65536).contains(&height),
         "Invalid monitor size"
     );
-    let scaled_width = (f64::from(width) * 720.0 / f64::from(height)).round() as u32;
+    let scaled_width = (f64::from(width) * f64::from(lines) / f64::from(height)).round() as u32;
     ensure!(
         (2..=8192).contains(&scaled_width),
         "Unsupported display aspect ratio"
     );
     Ok(Screen {
         width: scaled_width.next_multiple_of(2),
-        height: 720,
+        height: lines,
         ink: false,
     })
 }
@@ -758,7 +780,7 @@ impl Monitor {
         if selected.len() == 1 {
             let target = &selected[0];
             let (x, y, w, h) = target.rect;
-            let screen = scale_screen(w, h)?;
+            let screen = windows_screen(w, h)?;
             println!(
                 "[WINDOWS] Windows monitor {}: {w}x{h} at ({x}, {y}) -> {}x{}",
                 target.display_label(),
@@ -805,7 +827,7 @@ impl Monitor {
             i32::try_from(left).context("Invalid Windows monitor layout")?,
             i32::try_from(top).context("Invalid Windows monitor layout")?,
         );
-        let screen = scale_screen(w, h)?;
+        let screen = windows_screen(w, h)?;
         let labels = selected
             .iter()
             .map(WindowsMonitorInfo::display_label)
@@ -2358,6 +2380,19 @@ mod tests {
         desktop.execute(&list).await?;
         desktop.reset().await?;
         assert!(capture.jpeg().await? == plain);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_capture_height_is_bounded_and_keeps_aspect() -> Result<()> {
+        for bad in ["", "abc", "719", "721", "1082", "-1"] {
+            assert!(parse_capture_height(bad).is_err(), "{bad}");
+        }
+        let lines = parse_capture_height("1080")?;
+        for (w, h) in [(2560, 1440), (1920, 1080)] {
+            let screen = scale_screen_to(w, h, lines)?;
+            assert_eq!((screen.width, screen.height), (1920, 1080));
+        }
         Ok(())
     }
 

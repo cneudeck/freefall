@@ -666,6 +666,7 @@ mod platform {
             CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP,
             HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
         },
+        System::Power::{ES_DISPLAY_REQUIRED, SetThreadExecutionState},
         UI::WindowsAndMessaging::{
             CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, ICONINFO,
         },
@@ -757,6 +758,7 @@ mod platform {
         desktop_bgra: Vec<u8>,
         desktop_dims: (u32, u32),
         has_frame: bool,
+        initial_wait_done: bool,
         cursor_pos: CursorPos,
         cursor_shape: Option<CursorShape>,
         cursor_shape_buf: Vec<u8>,
@@ -882,6 +884,7 @@ mod platform {
                 desktop_bgra: Vec::new(),
                 desktop_dims: (0, 0),
                 has_frame: false,
+                initial_wait_done: false,
                 cursor_pos: CursorPos::default(),
                 cursor_shape: None,
                 cursor_shape_buf: Vec::new(),
@@ -972,8 +975,13 @@ mod platform {
             encoder: &mut FrameEncoder,
             screen: Screen,
         ) -> std::result::Result<(u32, u32), DxgiError> {
-            let max_attempts = if self.has_frame { 1 } else { 3 };
-            let timeout_ms = if self.has_frame { 0 } else { 100 };
+            // A sleeping display never presents. Wait for it once, then only poll,
+            // so retries do not stall frames that GDI is already delivering.
+            let (max_attempts, timeout_ms) = if self.has_frame || self.initial_wait_done {
+                (1, 0)
+            } else {
+                (3, 100)
+            };
 
             for attempt in 0..max_attempts {
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -1086,6 +1094,7 @@ mod platform {
                             break;
                         }
                         if attempt + 1 == max_attempts {
+                            self.initial_wait_done = true;
                             return Err(DxgiError::Transient(anyhow!(
                                 "DXGI initial frame timed out"
                             )));
@@ -1609,6 +1618,8 @@ mod platform {
         }
 
         fn capture_rgb(&mut self, screen: Screen) -> Result<()> {
+            // Restart the display idle timer: a display that sleeps stops producing frames.
+            unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) };
             let now = Instant::now();
             let mut dxgi_err = None;
             if self.dxgi_policy.should_try_dxgi(now) {
@@ -1618,7 +1629,12 @@ mod platform {
                         self.note_backend(ActiveBackend::Dxgi);
                         return Ok(());
                     }
-                    Err(e) => dxgi_err = Some(e),
+                    Err(e) => {
+                        if self.active_backend != ActiveBackend::Gdi {
+                            eprintln!("[WINDOWS] DXGI capture failed ({e:#}); trying GDI");
+                        }
+                        dxgi_err = Some(e);
+                    }
                 }
             }
 
@@ -1658,7 +1674,7 @@ mod platform {
     #[test]
     #[ignore = "offline benchmark, captures desktop pixels in memory only"]
     fn phase2_windows_capture() -> Result<()> {
-        use crate::backend::capture::scale_screen;
+        use crate::backend::capture::windows_screen;
         use windows_sys::Win32::UI::HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
         };
@@ -1667,7 +1683,7 @@ mod platform {
         ensure!(!monitors.is_empty(), "No displays");
         for monitor in monitors {
             let (x, y, w, h) = monitor.rect;
-            let screen = scale_screen(w, h)?;
+            let screen = windows_screen(w, h)?;
             let target = MonitorTarget {
                 id: monitor.id,
                 offset: (x, y),
@@ -1677,12 +1693,17 @@ mod platform {
             let mut times = Vec::new();
             let mut dxgi = 0;
             let mut gdi = 0;
+            let mut changed = 0;
+            let mut previous = None;
             for i in 0..65 {
                 let start = std::time::Instant::now();
                 let raw = capture.capture_frame(screen, None, FrameEncoding::NativeRaw)?;
                 let elapsed = start.elapsed();
                 assert_eq!(raw.dimensions, (w, h));
+                let bytes = raw.frame.to_wire_bytes()?;
+                let fresh = previous.replace(bytes.clone()).is_some_and(|p| p != bytes);
                 if i >= 5 {
+                    changed += usize::from(fresh);
                     times.push(elapsed.as_secs_f64() * 1000.0);
                     dxgi += usize::from(capture.active_backend == ActiveBackend::Dxgi);
                     gdi += usize::from(capture.active_backend == ActiveBackend::Gdi);
@@ -1693,12 +1714,13 @@ mod platform {
             }
             times.sort_by(f64::total_cmp);
             println!(
-                "capture {w}x{h} -> {}x{} dxgi={dxgi} gdi={gdi} xcap={} p50={:.2}ms p95={:.2}ms over100ms={}",
+                "capture {w}x{h} -> {}x{} dxgi={dxgi} gdi={gdi} xcap={} p50={:.2}ms p95={:.2}ms max={:.2}ms over100ms={} changed={changed}/60",
                 screen.width,
                 screen.height,
                 60 - dxgi - gdi,
                 times[29],
                 times[56],
+                times[59],
                 times.iter().filter(|&&t| t > 100.0).count()
             );
         }

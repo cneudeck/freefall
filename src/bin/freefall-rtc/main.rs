@@ -926,6 +926,13 @@ mod tests {
     #[test]
     #[ignore = "offline benchmark using generated thin strokes"]
     fn phase2_codec() -> Result<()> {
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            codec_benchmark(w, h)?;
+        }
+        Ok(())
+    }
+
+    fn codec_benchmark(w: usize, h: usize) -> Result<()> {
         let mut codec = FrameEncoder::new()?;
         let mut decoder = openh264::decoder::Decoder::new()?;
         let mut times = Vec::new();
@@ -936,15 +943,15 @@ mod tests {
         let mut decoded = 0;
         for i in 0..65 {
             // Scrolling rows of 1-3 px strokes over a dark background.
-            let mut rgb = vec![20u8; 1280 * 720 * 3];
+            let mut rgb = vec![20u8; w * h * 3];
             for (n, pixel) in rgb.chunks_exact_mut(3).enumerate() {
-                let x = n % 1280;
-                let y = (n / 1280 + i * 3) % 720;
+                let x = n % w;
+                let y = (n / w + i * 3) % h;
                 if y % 20 < 12 && x % 9 < 1 + (x / 9 + y / 20) % 3 && x % 100 < 75 {
                     pixel.fill(235);
                 }
             }
-            let packet = VideoFrame::rgb24(1280, 720, rgb.clone())?.to_wire_bytes()?;
+            let packet = VideoFrame::rgb24(w as u32, h as u32, rgb.clone())?.to_wire_bytes()?;
             let start = std::time::Instant::now();
             let encoded = codec.encode_packet(packet)?;
             let elapsed = start.elapsed();
@@ -961,9 +968,9 @@ mod tests {
                 continue;
             }
             decoded += 1;
-            assert_eq!(pic.dimensions(), (1280, 720));
+            assert_eq!(pic.dimensions(), (w, h));
             for (n, pixel) in rgb.chunks_exact(3).enumerate() {
-                let actual = pic.y()[n / 1280 * pic.strides().0 + n % 1280];
+                let actual = pic.y()[n / w * pic.strides().0 + n % w];
                 let expected = 16.0 + f64::from(pixel[0]) * 219.0 / 255.0;
                 squared_error += (expected - f64::from(actual)).powi(2);
                 pixels += 1;
@@ -977,7 +984,7 @@ mod tests {
         times.sort_by(f64::total_cmp);
         let psnr = 10.0 * (255.0_f64.powi(2) * pixels as f64 / squared_error).log10();
         println!(
-            "encode p50={:.2}ms p95={:.2}ms decoded={decoded}/60 luma_psnr={psnr:.2}dB missed_strokes={missed}/{strokes}",
+            "encode {w}x{h} p50={:.2}ms p95={:.2}ms decoded={decoded}/60 luma_psnr={psnr:.2}dB missed_strokes={missed}/{strokes}",
             times[29], times[56]
         );
         Ok(())
