@@ -199,6 +199,16 @@ impl TrayHandle {
         let _ = (&self.inner, state);
     }
 
+    /// Show a desktop notification from the tray icon where that is supported.
+    pub fn notify(&self, text: &str) {
+        #[cfg(windows)]
+        if let Some(inner) = &self.inner {
+            inner.notify(text);
+        }
+        #[cfg(not(windows))]
+        let _ = text;
+    }
+
     /// Whether a desktop tray host is currently attached and visible to the user.
     ///
     /// Used to avoid hiding the bar with `close_to_tray` when no tray icon is
@@ -516,7 +526,7 @@ mod windows_impl {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -538,6 +548,7 @@ mod windows_impl {
     const TRAY_ICON_ID: u32 = 1;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const WM_TRAY_UPDATE: u32 = WM_APP + 2;
+    const WM_TRAY_NOTIFY: u32 = WM_APP + 20;
     const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
 
     const MENU_TOGGLE_VISIBLE: usize = 1001;
@@ -554,6 +565,7 @@ mod windows_impl {
     unsafe impl Sync for SendHwnd {}
 
     struct WinTrayContext {
+        notice: Arc<Mutex<Option<String>>>,
         state: Arc<Mutex<TrayState>>,
         on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
         hicon: HICON,
@@ -565,6 +577,7 @@ mod windows_impl {
     pub(super) struct WindowsTray {
         hwnd: SendHwnd,
         state: Arc<Mutex<TrayState>>,
+        notice: Arc<Mutex<Option<String>>>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -575,12 +588,14 @@ mod windows_impl {
         ) -> Option<Self> {
             let state = Arc::new(Mutex::new(initial));
             let thread_state = state.clone();
+            let notice = Arc::default();
+            let thread_notice = Arc::clone(&notice);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<SendHwnd>>(1);
 
             let thread = std::thread::Builder::new()
                 .name("freefall-tray".to_owned())
                 .spawn(move || {
-                    run_tray_thread(thread_state, on_command, ready_tx);
+                    run_tray_thread(thread_state, thread_notice, on_command, ready_tx);
                 })
                 .ok()?;
 
@@ -588,6 +603,7 @@ mod windows_impl {
                 Ok(Some(hwnd)) => Some(Self {
                     hwnd,
                     state,
+                    notice,
                     thread: Some(thread),
                 }),
                 _ => {
@@ -601,6 +617,13 @@ mod windows_impl {
             *self.state.lock().unwrap() = next;
             unsafe {
                 let _ = PostMessageW(self.hwnd.0, WM_TRAY_UPDATE, 0, 0);
+            }
+        }
+
+        pub(super) fn notify(&self, text: &str) {
+            *self.notice.lock().unwrap() = Some(text.to_owned());
+            unsafe {
+                let _ = PostMessageW(self.hwnd.0, WM_TRAY_NOTIFY, 0, 0);
             }
         }
 
@@ -618,9 +641,9 @@ mod windows_impl {
         s.encode_utf16().chain([0]).collect()
     }
 
-    fn write_tip(dst: &mut [u16; 128], text: &str) {
+    fn write_tip<const N: usize>(dst: &mut [u16; N], text: &str) {
         dst.fill(0);
-        for (slot, unit) in dst.iter_mut().take(127).zip(text.encode_utf16()) {
+        for (slot, unit) in dst.iter_mut().take(N - 1).zip(text.encode_utf16()) {
             *slot = unit;
         }
     }
@@ -659,6 +682,7 @@ mod windows_impl {
 
     fn run_tray_thread(
         state: Arc<Mutex<TrayState>>,
+        notice: Arc<Mutex<Option<String>>>,
         on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
         ready_tx: mpsc::SyncSender<Option<SendHwnd>>,
     ) {
@@ -717,6 +741,7 @@ mod windows_impl {
 
             let mut ctx = Box::new(WinTrayContext {
                 state,
+                notice,
                 on_command,
                 hicon,
                 owns_icon,
@@ -849,6 +874,22 @@ mod windows_impl {
                         let state = *ctx.state.lock().unwrap();
                         let tip = tooltip_text(state);
                         let nid = build_notify_icon_data(hwnd, ctx.hicon, &tip);
+                        unsafe {
+                            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                        }
+                    }
+                    return 0;
+                }
+                WM_TRAY_NOTIFY => {
+                    let notice = ctx.notice.lock().unwrap().take();
+                    if ctx.icon_added
+                        && let Some(text) = notice
+                    {
+                        let tip = tooltip_text(*ctx.state.lock().unwrap());
+                        let mut nid = build_notify_icon_data(hwnd, ctx.hicon, &tip);
+                        nid.uFlags |= NIF_INFO;
+                        write_tip(&mut nid.szInfoTitle, "Freefall");
+                        write_tip(&mut nid.szInfo, &text);
                         unsafe {
                             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                         }

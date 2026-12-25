@@ -52,6 +52,7 @@ use crate::{
 };
 
 mod accounts;
+mod agents;
 mod history;
 #[cfg(target_os = "linux")]
 mod hyprland;
@@ -590,6 +591,7 @@ impl DiagnosticsState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarAction {
+    RefreshAgents,
     BarInput,
     BrowseMemory(uuid::Uuid, Option<crate::task_memory::Deletion>),
     Connect {
@@ -1121,6 +1123,7 @@ impl SettingsEditor {
             webos_key: base.webos_key.clone(),
             webos_mjpeg_url: base.webos_mjpeg_url.clone(),
             webos_toasts: merge_setting(base.webos_toasts, self.webos_toasts, true),
+            agents: base.agents.clone(),
             windows_action_speed: merge_setting(
                 base.windows_action_speed,
                 self.windows_action_speed,
@@ -1470,6 +1473,7 @@ impl TrayCommandEffect {
 
 #[derive(Clone, Debug)]
 enum BarEvent {
+    Agents(Result<Vec<crate::agents::Agent>, String>),
     Memory(uuid::Uuid, Option<crate::task_memory::Listing>),
     Session(SessionEvent),
     WakeStatus {
@@ -1543,6 +1547,7 @@ enum BarEvent {
 pub enum BarPane {
     Context,
     Planner,
+    Agents,
     Log,
     Settings,
 }
@@ -1567,6 +1572,7 @@ pub struct BarState {
     account_editor: accounts::Editor,
     profile_usage: accounts::ProfileUsage,
     history: history::Browser,
+    agents: agents::Agents,
     pub sign_in: SignInUiState,
     pub bar_visible: bool,
     pub close_to_tray: bool,
@@ -1662,6 +1668,7 @@ impl BarState {
             account_editor: accounts::Editor::default(),
             profile_usage: accounts::ProfileUsage::default(),
             history: history::Browser::default(),
+            agents: agents::Agents::default(),
             sign_in: SignInUiState::Idle,
             bar_visible: true,
             close_to_tray,
@@ -2855,6 +2862,7 @@ impl BarState {
             self.history.close();
         }
         match event {
+            BarEvent::Agents(result) => self.update_agents(result),
             BarEvent::Memory(id, result) => self.finish_history(id, result),
             BarEvent::Session(ev) => self.apply_event(ev),
             BarEvent::WakeStatus { listening, text } => {
@@ -3801,6 +3809,20 @@ fn spawn_driver(
         let mut update_task: Option<tokio::task::JoinHandle<()>> = None;
         let usage_cancel = CancellationToken::new();
         let mut usage_checks = tokio::task::JoinSet::new();
+        let refresh_agents = Arc::new(tokio::sync::Notify::new());
+        // Dropping the set with this driver also stops a helper that is still running.
+        let mut agent_watch = tokio::task::JoinSet::new();
+        if let Some(argv) = base_opts.loaded_config.agents.clone() {
+            let (tx, wake_ui) = (events.clone(), repaint.clone());
+            let refresh = refresh_agents.clone();
+            agent_watch.spawn(async move {
+                crate::agents::watch(argv, &refresh, |result| {
+                    emit(&tx, &wake_ui, BarEvent::Agents(result));
+                    std::future::ready(())
+                })
+                .await;
+            });
+        }
 
         if base_opts.wake_word_enabled() {
             wake = Some(WakeHandle::start(
@@ -4687,6 +4709,7 @@ fn spawn_driver(
                                 }
                             }
                         }
+                        BarAction::RefreshAgents => refresh_agents.notify_one(),
                         BarAction::ClearOverlay => {
                             if let Some(session) = &active {
                                 let _ = session.control.send(ControlCommand::ClearOverlay).await;
@@ -5268,6 +5291,9 @@ impl BarApp {
             if let Some(effect) = self.state.apply_bar_event(event) {
                 self.apply_effect(ctx, effect);
             }
+        }
+        if let Some(notice) = self.state.agents.take_notice() {
+            self.tray.notify(&notice);
         }
     }
 
@@ -6674,6 +6700,9 @@ impl BarApp {
             }
 
             let log_label = format!("Log ({})", self.state.logs.len());
+            if self.state.base_opts.loaded_config.agents.is_some() {
+                self.agents_tab(ui, ctx);
+            }
             for (pane, label, hint) in [
                 (
                     BarPane::Planner,
@@ -6737,6 +6766,7 @@ impl BarApp {
         match self.state.pane {
             Some(BarPane::Context) => self.context_ui(ui, ctx),
             Some(BarPane::Planner) => self.planner_pane_ui(ui, ctx, now),
+            Some(BarPane::Agents) => self.agents_pane_ui(ui),
             Some(BarPane::Log) => self.log_drawer_ui(ui, ctx, now),
             Some(BarPane::Settings) => self.settings_ui(ui, ctx, now),
             None => {}
@@ -9873,6 +9903,11 @@ fn paint_pane_icon(painter: &egui::Painter, center: Pos2, color: Color32, pane: 
                 vec![at(-5.0, 2.0), at(-5.0, 0.0), at(5.0, 0.0), at(5.0, -2.0)],
                 stroke,
             ));
+        }
+        BarPane::Agents => {
+            for (x, y) in [(-4.0, -3.5), (4.0, -3.5), (0.0, 4.0)] {
+                painter.circle_stroke(at(x, y), 2.4, stroke);
+            }
         }
         BarPane::Log => {
             for y in [-4.0, 0.0, 4.0] {

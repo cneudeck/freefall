@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { status, summarize } = require('./status.cjs');
 const { start } = require('./start.cjs');
 const { profile } = require('./configure.cjs');
+const { agents } = require('./agents.cjs');
 
 test('reports counts without disclosing thread content', () => {
   assert.equal(summarize([
@@ -54,7 +55,33 @@ test('requires approval for every generated Codex action', () => {
   const text = profile('m', ['C:\\code\\Plan Mark', 'C:\\code\\b_c']);
   assert.match(text, /\[actions\."codex plan-mark"\]\n.*\nargv = .*\ninput = true\n/);
   assert.equal(text.match(/input = true/g).length, 2);
+  assert.match(text, /^agents = \[.*agents\.cjs.*Plan Mark.*b_c"\]\n/);
   assert.equal(text.match(/\[actions\."t3-status /g).length, 2);
   assert.throws(() => profile('m', ['C:\\a\\x', 'C:\\b\\X']), /distinct/);
   assert.throws(() => profile('m', []), /Usage/);
+});
+
+test('lists busy and recent top-level agents', () => {
+  const now = Date.parse('2026-12-24T12:00:00Z');
+  const row = (threadId, status, extra) => ({
+    threadId, status, title: threadId, providerInstanceId: 'codex', updatedAt: '2026-12-24T11:00:00Z', ...extra });
+  const old = { updatedAt: '2026-12-20T00:00:00Z' };
+  const list = agents('C:\\code\\App', [
+    row('a', 'running', old),
+    row('b', 'completed', { waitingForInput: true, ...old }),
+    row('c', 'waiting'),
+    row('d', 'completed', { title: 'Voice task: fix it', link: 'https://app.t3.codes/threads/x-1/y' }),
+    row('e', 'failed', { link: 'file:///C:/x.exe' }),
+    row('f', 'running', { parentThreadId: 'a', relationshipToParent: 'fork' }),
+    row('hidden-child', 'running', { parentThreadId: 'a', relationshipToParent: 'subagent' }),
+    row('hidden-old', 'completed', old),
+    row('hidden-idle', 'idle'),
+    row('hidden-stopped', 'interrupted')
+  ], now);
+  assert.deepEqual(list.map(a => a.id + ':' + a.state),
+    ['a:running', 'b:waiting', 'c:running', 'd:done', 'e:failed', 'f:running']);
+  assert.deepEqual(list[3], { id: 'd', project: 'App', title: 'fix it', agent: 'codex', state: 'done',
+    link: 'https://app.t3.codes/threads/x-1/y' });
+  assert.equal(list[4].link, null);
+  assert.throws(() => agents('C:\\code\\App', [{}], now));
 });

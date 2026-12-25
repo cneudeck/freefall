@@ -269,101 +269,112 @@ impl Drop for Running {
 
 impl Action {
     pub(crate) async fn run(&self, input: Option<&str>) -> Result<String> {
-        let (program, args) = self.argv.split_first().context("Missing action program")?;
-        let mut cmd = command(program);
-        cmd.args(args)
-            .env_clear()
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if input.is_some() {
-            cmd.stdin(Stdio::piped());
-        }
-        isolate_process_group(&mut cmd);
-        #[cfg(not(windows))]
-        let allowed_env: &[&str] = &[
-            "PATH",
-            "HOME",
-            "LANG",
-            "USER",
-            "TZ",
-            "XDG_RUNTIME_DIR",
-            "XDG_CONFIG_HOME",
-            "XDG_CURRENT_DESKTOP",
-            "WAYLAND_DISPLAY",
-            "DISPLAY",
-            "SWAYSOCK",
-            "NIRI_SOCKET",
-            "HYPRLAND_INSTANCE_SIGNATURE",
-            "DBUS_SESSION_BUS_ADDRESS",
-        ];
-        #[cfg(windows)]
-        let allowed_env: &[&str] = &[
-            "PATH",
-            "PATHEXT",
-            "SYSTEMROOT",
-            "WINDIR",
-            "SYSTEMDRIVE",
-            "COMSPEC",
-            "USERPROFILE",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "TEMP",
-            "TMP",
-            "PROGRAMFILES",
-            "PROGRAMFILES(X86)",
-            "PROGRAMDATA",
-        ];
-        for key in allowed_env {
-            if let Some(value) = env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
-        let mut child = Running::new(cmd.spawn().context("Could not start local action")?);
-        let mut stdout =
-            BufReader::new(child.child.stdout.take().context("Missing action output")?);
         // Handing over a request can take longer than reading a status.
         let limit = Duration::from_secs(if input.is_some() { 10 } else { 3 });
-        timeout(limit, async {
-            if let Some(input) = input {
-                let mut stdin = child.child.stdin.take().context("Missing action input")?;
-                stdin.write_all(input.as_bytes()).await?;
-                stdin.shutdown().await?;
-            }
-            const LIMIT: usize = 512;
-            loop {
-                let chunk = stdout.fill_buf().await?;
-                let skip = chunk
-                    .iter()
-                    .take_while(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-                    .count();
-                if skip == 0 {
-                    break;
-                }
-                stdout.consume(skip);
-            }
-            let mut data = Vec::new();
-            (&mut stdout)
-                .take(LIMIT as u64 + 1)
-                .read_to_end(&mut data)
-                .await?;
-            let truncated = data.len() > LIMIT;
-            if truncated {
-                data.truncate(LIMIT);
-                trim_incomplete_utf8(&mut data);
-                tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
-            }
-            let status = child.child.wait().await?;
-            ensure!(status.success(), "Local action failed ({status})");
-            let raw = String::from_utf8_lossy(&data);
-            let mut text = sanitize_banner_text(&raw);
-            if truncated && !text.is_empty() {
-                text.push('…');
-            }
-            Ok(text)
-        })
-        .await
-        .context("Local action timed out")?
+        let (mut data, truncated) = run_command(&self.argv, input, limit, 512).await?;
+        if truncated {
+            trim_incomplete_utf8(&mut data);
+        }
+        let mut text = sanitize_banner_text(&String::from_utf8_lossy(&data));
+        if truncated && !text.is_empty() {
+            text.push('…');
+        }
+        Ok(text)
     }
+}
+
+/// Run a configured command with a minimal environment. Returns its output, cut at
+/// `max` bytes after any leading blanks, and whether it was cut.
+pub(crate) async fn run_command(
+    argv: &[String],
+    input: Option<&str>,
+    limit: Duration,
+    max: usize,
+) -> Result<(Vec<u8>, bool)> {
+    let (program, args) = argv.split_first().context("Missing action program")?;
+    let mut cmd = command(program);
+    cmd.args(args)
+        .env_clear()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    isolate_process_group(&mut cmd);
+    #[cfg(not(windows))]
+    let allowed_env: &[&str] = &[
+        "PATH",
+        "HOME",
+        "LANG",
+        "USER",
+        "TZ",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CURRENT_DESKTOP",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "SWAYSOCK",
+        "NIRI_SOCKET",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ];
+    #[cfg(windows)]
+    let allowed_env: &[&str] = &[
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+    ];
+    for key in allowed_env {
+        if let Some(value) = env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    let mut child = Running::new(cmd.spawn().context("Could not start local action")?);
+    let mut stdout = BufReader::new(child.child.stdout.take().context("Missing action output")?);
+    timeout(limit, async {
+        if let Some(input) = input {
+            let mut stdin = child.child.stdin.take().context("Missing action input")?;
+            stdin.write_all(input.as_bytes()).await?;
+            stdin.shutdown().await?;
+        }
+        loop {
+            let chunk = stdout.fill_buf().await?;
+            let skip = chunk
+                .iter()
+                .take_while(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                .count();
+            if skip == 0 {
+                break;
+            }
+            stdout.consume(skip);
+        }
+        let mut data = Vec::new();
+        (&mut stdout)
+            .take(max as u64 + 1)
+            .read_to_end(&mut data)
+            .await?;
+        let truncated = data.len() > max;
+        if truncated {
+            data.truncate(max);
+            tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+        }
+        let status = child.child.wait().await?;
+        ensure!(status.success(), "Local action failed ({status})");
+        Ok((data, truncated))
+    })
+    .await
+    .context("Local action timed out")?
 }
 
 fn trim_incomplete_utf8(data: &mut Vec<u8>) {

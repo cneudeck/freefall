@@ -311,6 +311,9 @@ pub struct ConfigFile {
     pub webos_toasts: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_action_speed: Option<ActionSpeed>,
+    /// Command that lists coding agents as JSON for the bar's Agents pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Actions::is_empty")]
     pub(crate) actions: Actions,
 }
@@ -333,6 +336,9 @@ impl ConfigFile {
 
     pub fn validate(&self) -> Result<()> {
         self.actions.validate()?;
+        if let Some(argv) = &self.agents {
+            crate::agents::validate(argv)?;
+        }
         if let Some(effort) = &self.reasoning_effort {
             ensure!(
                 REASONING_EFFORTS.contains(&effort.as_str()),
@@ -721,6 +727,7 @@ mod tests {
             webos_mjpeg_url: Some("off".into()),
             webos_toasts: Some(false),
             windows_action_speed: Some(ActionSpeed::Balanced),
+            agents: Some(vec!["agents".into()]),
             actions: Actions::default(),
         };
         cfg.set_wake_config(&WakeConfig {

@@ -4,6 +4,7 @@
 pub mod output;
 
 mod actions;
+mod agents;
 pub mod audio_devices;
 pub mod audio_recovery;
 pub mod auth;

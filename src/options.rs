@@ -2417,6 +2417,7 @@ argv = ["uname", "-sm"]
             webos_mjpeg_url: None,
             webos_toasts: None,
             windows_action_speed: None,
+            agents: None,
             actions: Actions::default(),
         };
         updated.set_wake_config(&WakeConfig {

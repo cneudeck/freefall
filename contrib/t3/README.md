@@ -21,6 +21,20 @@ The generator creates a separate local profile and refuses to overwrite an
 existing file. It records absolute paths. Regenerate after moving the checkout.
 Keep the overlay enabled.
 
+## Agents pane
+
+Expand the bar and open **Agents** to see threads from every configured project
+that are running, waiting for you, or finished or failed in the last day. The
+tab counts running agents and turns amber when one needs you. **Open** shows
+the thread on app.t3.codes. Subagents, idle threads and stopped runs are left out.
+
+The bar shows a status and Windows shows a notification when an agent finishes,
+fails or needs you. Freefall checks every 10 seconds while an agent is busy and
+every 60 seconds otherwise, so an alert can arrive that late.
+
+Skydive can see the bar and notifications while connected. Titles are hidden
+then, and never appear in alerts. Project names, providers and states do appear.
+
 ## What approval covers
 
 T3 starts these threads in its default access mode, normally **full access**,

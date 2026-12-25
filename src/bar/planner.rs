@@ -430,11 +430,15 @@ fn activity_ui(ui: &mut egui::Ui, p: &Palette, activity: &crate::session::Planne
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use clap::Parser;
 
-    fn draw(app: &mut BarApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    pub(in crate::bar) fn draw(
+        app: &mut BarApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         let width = expanded_bar_width(app.state.base_opts.mode) - 34.0;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -452,7 +456,7 @@ mod tests {
         frame
     }
 
-    fn click(app: &mut BarApp, ctx: &egui::Context, label: &str) {
+    pub(in crate::bar) fn click(app: &mut BarApp, ctx: &egui::Context, label: &str) {
         let pos = draw(app, ctx, vec![])
             .shapes
             .iter()

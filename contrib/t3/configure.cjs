@@ -7,7 +7,10 @@ function profile(model, projects) {
     throw new Error('Usage: node configure.cjs <codex-model> <project-directory>...');
   }
   const names = new Set();
-  return projects.flatMap(project => {
+  // Top-level keys must come before the first table.
+  const agents = 'agents = ' +
+    JSON.stringify([process.execPath, path.join(__dirname, 'agents.cjs'), ...projects]) + '\n';
+  return [agents, ...projects.flatMap(project => {
     const label = path.basename(project).replace(/[^\w .-]/g, '');
     const name = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 36);
     if (!name || names.has(name)) throw new Error('Give each project folder a distinct name: ' + project);
@@ -22,7 +25,7 @@ function profile(model, projects) {
         ['status.cjs']),
       ...action('codex', 'Start a Codex agent with full access in ' + label.slice(0, 60),
         ['start.cjs', model], ['input = true'])];
-  }).join('\n');
+  })].join('\n');
 }
 
 if (require.main === module) {
