@@ -17,3 +17,5 @@ result-*
 /android/local.properties
 /android/*.jks
 /android/*.keystore
+
+/freefall-t3.toml
